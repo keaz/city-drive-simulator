@@ -1,12 +1,14 @@
 import * as THREE from 'three';
-import { enhance, shared } from '../core/materials.ts';
+import type { Plan } from '../core/bake.ts';
+import { GLASS, lit, plain, solid } from '../core/lit.ts';
 import { Rng } from '../core/rng.ts';
 import type { ColliderMap } from './colliders.ts';
 import { GeoBuilder } from './geometry.ts';
 import { at, buildPieces, signal, type Lamp, type Piece } from './lanes.ts';
 import { CORNER, KERB_H, STOP_LINE, type CityLayout } from './layout.ts';
-import { scatter, type Placement } from './scatter.ts';
-import { buildTrees } from './trees.ts';
+import { Reach, scatter, type Placement } from './scatter.ts';
+import type { ShopSpot } from './shops.ts';
+import { buildTrees, bush, CROWN, hedge, hedgeCore, hedgeMaterial, LEAF, leafMaterial, tuft, type LeafSheet, type Tree } from './trees.ts';
 
 export interface ParkedSpot {
   x: number;
@@ -18,8 +20,8 @@ export interface Street {
   group: THREE.Group;
   parking: ParkedSpot[];
   pieces: Piece[];
-  /** Changes the lamps of every signal to match the time. */
-  updateSignals: (time: number) => void;
+  /** Changes the lamps of every signal to match the time, and the trees to match the place. */
+  update: (time: number, x: number, z: number) => void;
 }
 
 interface Head {
@@ -28,13 +30,20 @@ interface Head {
   dir: number;
 }
 
-export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: number): Street {
+export async function buildStreet(
+  c: CityLayout,
+  colliders: ColliderMap,
+  plan: Plan,
+  leaves: LeafSheet,
+  shops: readonly ShopSpot[],
+  pause: () => Promise<void>,
+): Promise<Street> {
   const group = new THREE.Group();
   const pieces = buildPieces(c);
   const rng = new Rng(21);
   const lampsTall: Placement[] = [];
   const lampsLow: Placement[] = [];
-  const trees: Placement[] = [];
+  const trees: Tree[] = [];
   const bins: Placement[] = [];
   const benches: Placement[] = [];
   const shelters: Placement[] = [];
@@ -43,9 +52,17 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
   const poles: Placement[] = [];
   const heads: (Head & Placement)[] = [];
   const parking: ParkedSpot[] = [];
-  const lights: { x: number; z: number; r: number; k: number }[] = [];
+  const hedges: Placement[] = [];
+  const lavender: Placement[] = [];
+  const grasses: Placement[] = [];
+  const shrubs: Placement[] = [];
+  const keepLeft: Placement[] = [];
   const blockAt = (x: number, z: number) => c.blocks.find((b) => x > b.rect.x0 && x < b.rect.x1 && z > b.rect.z0 && z < b.rect.z1);
-  const tint = (): THREE.Color => new THREE.Color().setHSL(rng.range(0.2, 0.3), rng.range(0.15, 0.5), rng.range(0.72, 0.95));
+  const tint = (): THREE.Color => new THREE.Color().setHSL(rng.range(0.17, 0.3), rng.range(0.1, 0.55), rng.range(0.78, 0.95), THREE.LinearSRGBColorSpace);
+  const plant = (x: number, z: number, scale: number, shape: number): void => {
+    trees.push({ x, z, y: KERB_H, yaw: rng.range(0, 6.28), scale, shape, color: tint() });
+    plan.crowns.push({ x, z, r: CROWN[shape]! * scale * 1.12 });
+  };
   const post = (x: number, z: number, r: number): void => colliders.add({ kind: 'post', x, z, r });
 
   pieces.forEach((p, n) => {
@@ -61,7 +78,7 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
       (big ? lampsTall : lampsLow).push({ ...q, y: KERB_H, yaw: yaw - Math.PI / 2 });
       post(q.x, q.z, 0.13);
       const under = at(p, s, h - (big ? 1.6 : 1.1));
-      lights.push({ ...under, r: big ? 17 : 14, k: big ? 1 : 0.85 });
+      plan.lamps.push({ ...under, r: big ? 17 : 14, k: big ? 1 : 0.85 });
     }
     const use = blockAt(...(Object.values(at(p, p.len / 2, h + 8)) as [number, number]))?.use;
     const every = use === 'homes' || use === 'park' || big ? 13.5 : 31;
@@ -70,17 +87,36 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
       const near = (s - first) % step;
       if (near < 3 || near > step - 3) continue;
       const q = at(p, s, h + 1.15);
-      trees.push({ ...q, y: KERB_H, yaw: rng.range(0, 6.28), scale: rng.range(0.78, 1.08) * (big ? 1 : 0.85), color: tint() });
+      plant(q.x, q.z, rng.range(0.82, 1.06), big ? rng.int(0, 1) : rng.int(2, 3));
       grates.push({ ...q, y: KERB_H + 0.006, yaw });
       post(q.x, q.z, 0.2);
     }
-    if (big && p.dir < 2)
-      for (let s = 9; s < p.len - 8; s += 11.5) {
-        if (rng.chance(0.2)) continue;
+    if (big && p.dir < 2) {
+      // The island: small trees, and between them hedges or beds of flowers.
+      const along = yaw - Math.PI / 2;
+      for (let s = 9, k = n; s < p.len - 8; s += 11.5, k++) {
         const q = at(p, s, 0);
-        trees.push({ ...q, y: KERB_H, yaw: rng.range(0, 6.28), scale: rng.range(0.6, 0.78), color: tint() });
-        post(q.x, q.z, 0.17);
+        if (rng.chance(0.85)) {
+          plant(q.x, q.z, rng.range(0.66, 0.8), rng.int(2, 3));
+          post(q.x, q.z, 0.17);
+        }
+        const last = Math.min(s + 10.4, p.len - 6.2);
+        if (k % 3 !== 0) {
+          for (let u = s + 2.1; u < last; u += 2) hedges.push({ ...at(p, u, 0), y: KERB_H + 0.02, yaw: along, color: tint() });
+          continue;
+        }
+        for (let u = s + 1.1; u < last; u += 0.42)
+          for (const v of [-0.75, -0.27, 0.27, 0.75]) {
+            const flower = Math.abs(v) < 0.5 ? grasses : lavender;
+            flower.push({ ...at(p, u + rng.range(-0.12, 0.12), v + rng.range(-0.1, 0.1)), y: KERB_H + 0.02, yaw: rng.range(0, 6.28), scale: rng.range(0.7, 1.05) });
+          }
       }
+      for (const [s, turn] of [[5.4, Math.PI], [p.len - 5.4, 0]] as const) {
+        const q = at(p, s, 0);
+        keepLeft.push({ ...q, y: KERB_H, yaw: yaw + turn });
+        post(q.x, q.z, 0.1);
+      }
+    }
     // --- Small things.
     const small = (list: Placement[], s: number, off: number, turn: number, r: number): void => {
       if (s > p.len - 4) return;
@@ -130,8 +166,17 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
         const x = rng.range(x0 + 9, x1 - 9);
         const z = rng.range(z0 + 9, z1 - 9);
         if (trees.some((t) => Math.hypot(t.x - x, t.z - z) < 5.2)) continue;
-        trees.push({ x, z, y: KERB_H, yaw: rng.range(0, 6.28), scale: rng.range(0.95, 1.4), color: tint() });
+        plant(x, z, rng.range(0.95, 1.3), rng.int(0, 3));
         post(x, z, 0.26);
+      }
+      // Shrubs along the edge of the lawn.
+      for (let i = 0; i < 150; i++) {
+        const side = rng.int(0, 3);
+        const u = rng.next();
+        const d = rng.range(5.6, 7.4);
+        const [x, z] = side === 0 ? [x0 + d, z0 + (z1 - z0) * u] : side === 1 ? [x1 - d, z0 + (z1 - z0) * u] : side === 2 ? [x0 + (x1 - x0) * u, z0 + d] : [x0 + (x1 - x0) * u, z1 - d];
+        if (Math.sin(u * 40 + side) < -0.2) continue;
+        shrubs.push({ x, z, y: KERB_H, yaw: rng.range(0, 6.28), scale: rng.range(0.7, 1.35), color: tint() });
       }
     }
     if (b.use === 'plaza') {
@@ -140,7 +185,7 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
         for (let v = 0.15; v < 0.9; v += 0.14) {
           const x = x0 + w * u;
           const z = z0 + (z1 - z0) * v;
-          trees.push({ x, z, y: KERB_H, yaw: rng.range(0, 6.28), scale: 0.8, color: tint() });
+          plant(x, z, 0.85, 3);
           grates.push({ x, z, y: KERB_H + 0.006, yaw: 0 });
           post(x, z, 0.2);
           if (rng.chance(0.5)) benches.push({ x: x + 2.4, z, y: KERB_H, yaw: 0 });
@@ -148,10 +193,55 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
     }
   }
 
-  group.add(buildTrees(trees, anisotropy));
+  // --- In front of cafés and shops.
+  const tables: Placement[] = [];
+  const parasols: Placement[] = [];
+  const planters: Placement[] = [];
+  const onWalk = (x: number, z: number): boolean => {
+    const b = blockAt(x, z);
+    if (!b) return false;
+    const { rect: r, walk: w } = b;
+    return x < r.x0 + w.x0 || x > r.x1 - w.x1 || z < r.z0 + w.z0 || z > r.z1 - w.z1;
+  };
+  for (const s of shops) {
+    const [tx, tz] = [s.nz, -s.nx];
+    const spot = (u: number, out: number): { x: number; z: number } => ({ x: s.x + tx * u + s.nx * out, z: s.z + tz * u + s.nz * out });
+    const m = spot(0, 1.5);
+    if (!onWalk(m.x, m.z)) continue;
+    const face = Math.atan2(s.nx, s.nz);
+    if (s.kind === 'cafe' || s.kind === 'bakery') {
+      for (let u = -s.width / 2 + 1.5; u < s.width / 2 - 1; u += 2.3) {
+        if (rng.chance(0.3)) continue;
+        const q = spot(u, 1.15);
+        tables.push({ ...q, y: KERB_H, yaw: face + rng.range(-0.25, 0.25) });
+        if (rng.chance(0.4)) parasols.push({ ...q, y: KERB_H, yaw: rng.range(0, 1) });
+        post(q.x, q.z, 0.4);
+      }
+    } else if (rng.chance(0.45))
+      for (const u of [-s.width / 2 + 0.3, s.width / 2 - 0.3]) {
+        const q = spot(u, 0.5);
+        planters.push({ ...q, y: KERB_H, yaw: face, color: tint() });
+        post(q.x, q.z, 0.35);
+      }
+  }
+
+  await pause();
+  group.add(buildTrees(trees, leaves));
+  await pause();
+  const low = leafMaterial(leaves, [0, 110, 135]);
+  const round = leafMaterial(leaves, [0, 110, 135], 0.9); // bushes are too small to shade themselves well
+  const beds = { cell: 110, reach: 135, small: true };
+  group.add(
+    scatter(hedge(LEAF.box, 5), low, hedges, { ...beds, cast: false }),
+    scatter(hedgeCore(), hedgeMaterial(leaves), hedges, { ...beds, reach: 260 }),
+    scatter(tuft(LEAF.lavender, 0.62, 2), low, lavender, { ...beds, cast: false }),
+    scatter(tuft(LEAF.grass, 0.78, 4), low, grasses, { ...beds, cast: false }),
+    scatter(bush(LEAF.laurel, 74, 0.62, [0.75, 0.62, 0.75], 8), round, shrubs, beds),
+    scatter(bush(LEAF.box, 64, 0.36, [0.36, 0.36, 0.36], 9).translate(0, 0.42, 0), round, planters, beds),
+  );
 
   // --- Models.
-  const metal = enhance(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.45, metalness: 0.6 }), { key: 'street-metal', occlusion: '0.8' });
+  const metal = solid(0xffffff, 0.45, 0.5, { vertexColors: true });
   const V = (x: number, y: number, z: number): THREE.Vector3 => new THREE.Vector3(x, y, z);
   const lampModel = (height: number, reach: number): { pole: THREE.BufferGeometry; glow: THREE.BufferGeometry } => {
     const g = new GeoBuilder();
@@ -172,15 +262,15 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
     l.quad(l.vertex(-0.11, y, z - 0.34, 0, -1, 0), l.vertex(0.11, y, z - 0.34, 0, -1, 0), l.vertex(0.11, y, z + 0.34, 0, -1, 0), l.vertex(-0.11, y, z + 0.34, 0, -1, 0));
     return { pole: g.build(), glow: l.build() };
   };
-  const lampGlow = new THREE.ShaderMaterial({
-    uniforms: { uNight: shared.uNight },
-    vertexShader: 'void main(){ gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
-    fragmentShader: 'uniform float uNight; void main(){ gl_FragColor = vec4(mix(vec3(0.5), vec3(26.0, 19.0, 11.5), uNight), 1.0); }',
-    side: THREE.DoubleSide,
-  });
+  const lampGlow = plain(
+    'lamp',
+    'void main(){ gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
+    'uniform float uNight; void main(){ gl_FragColor = vec4(mix(vec3(0.5), vec3(26.0, 19.0, 11.5), uNight), 0.0); }',
+    { side: THREE.DoubleSide },
+  );
   for (const [list, hgt, reach] of [[lampsTall, 9.2, 1.7], [lampsLow, 7, 1.15]] as const) {
     const m = lampModel(hgt, reach);
-    group.add(scatter(m.pole, metal, list), scatter(m.glow, lampGlow, list, { cast: false, receive: false }));
+    group.add(scatter(m.pole, metal, list), scatter(m.glow, lampGlow, list, { cast: false }));
   }
 
   const bin = new GeoBuilder();
@@ -199,7 +289,7 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
     bench.box(x, 0, 0, 0.05, 0.43, 0.42);
     bench.box(x, 0.43, 0.33, 0.05, 0.48, 0.04);
   }
-  const wood = enhance(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7 }), { key: 'wood', surface: 'diffuseColor.rgb *= 0.75 + 0.5 * vnoise(vWPos.xz * vec2(30.0, 30.0));', occlusion: '0.8' });
+  const wood = solid(0xffffff, 0.68, 0, { vertexColors: true, grit: 0.35 });
   group.add(scatter(bench.build(), wood, benches, { small: true }));
 
   const bollard = new GeoBuilder();
@@ -212,11 +302,86 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
   const grate = new GeoBuilder();
   grate.box(0, 0, 0, 1.3, 0.012, 1.3);
   group.add(
-    scatter(grate.build(), enhance(new THREE.MeshStandardMaterial({ roughness: 0.9 }), {
-      key: 'grate',
-      surface: 'diffuseColor.rgb = mix(vec3(0.07,0.055,0.04), vec3(0.03), step(0.5, fract(vWPos.x * 12.0))) * (0.7 + 0.6 * vnoise(vWPos.xz * 14.0));',
-    }), grates, { cast: false, small: true }),
+    scatter(
+      grate.build(),
+      lit({
+        key: 'grate',
+        rough: 0.85,
+        vertexPars: 'varying vec2 vAt;',
+        vertexMain: 'vAt = position.xz;',
+        fragmentPars: 'varying vec2 vAt;',
+        surface: `float r = length(vAt), px = max(fwidth(vAt.x), fwidth(vAt.y)), show = smoothstep(0.03, 0.008, px);
+          float bars = smoothstep(0.32, 0.38, abs(fract(r * 15.0) - 0.5)), spoke = step(abs(fract(atan(vAt.y, vAt.x) * 2.5465) - 0.5), 0.06), rim = step(0.6, max(abs(vAt.x), abs(vAt.y)));
+          color = mix(vec3(0.045, 0.034, 0.024), vec3(0.085, 0.07, 0.058), mix(0.5, max(max(bars, spoke), rim), show)) * (0.7 + 0.6 * vnoise(vWPos.xz * 14.0));
+          if (r < 0.24) color = vec3(0.04, 0.03, 0.02);`,
+      }),
+      grates,
+      { cast: false, small: true },
+    ),
   );
+
+  // Tables outside cafés, parasols, planters.
+  const set = new GeoBuilder();
+  set.color = [0.5, 0.33, 0.18];
+  set.tube(0, 0.71, 0, 0.35, 0.35, 0.03, 18);
+  set.color = [0.06, 0.06, 0.065];
+  set.tube(0, 0, 0, 0.2, 0.03, 0.05, 12);
+  set.tube(0, 0.05, 0, 0.025, 0.025, 0.66, 8, false);
+  for (const s of [-1, 1]) {
+    const x = s * 0.68;
+    set.color = [0.44, 0.28, 0.15];
+    set.box(x, 0.44, 0, 0.4, 0.03, 0.4, 0, false);
+    for (let i = 0; i < 3; i++) set.box(x + s * 0.2, 0.6 + i * 0.11, 0, 0.02, 0.07, 0.38, 0, false);
+    set.color = [0.06, 0.06, 0.065];
+    for (const [px, pz, h] of [[0.18, 0.18, 0.88], [0.18, -0.18, 0.88], [-0.18, 0.18, 0.44], [-0.18, -0.18, 0.44]] as const) set.box(x + s * px, 0, pz, 0.025, h, 0.025);
+  }
+  group.add(scatter(set.build(), wood, tables, { small: true }));
+  const shade = new GeoBuilder();
+  shade.color = [0.35, 0.35, 0.36];
+  shade.tube(0, 0, 0, 0.022, 0.022, 2.5, 8);
+  shade.color = [0.62, 0.58, 0.48];
+  for (let i = 0; i < 8; i++) {
+    const [a, b] = [(i / 8) * Math.PI * 2, ((i + 1) / 8) * Math.PI * 2];
+    const mid = (a + b) / 2;
+    for (const k of [1, -1]) {
+      const v = (x: number, y: number, z: number): number => shade.vertex(x, y, z, Math.sin(mid) * 0.34 * k, 0.94 * k, Math.cos(mid) * 0.34 * k);
+      const t = [v(0, 2.52, 0), v(Math.sin(a) * 1.25, 2.1, Math.cos(a) * 1.25), v(Math.sin(b) * 1.25, 2.1, Math.cos(b) * 1.25)];
+      shade.idx.push(...(k > 0 ? t : t.reverse()));
+    }
+  }
+  group.add(scatter(shade.build(), wood, parasols, { small: true }));
+  const box = new GeoBuilder();
+  box.color = [0.2, 0.2, 0.205];
+  box.box(0, 0, 0, 0.62, 0.52, 0.62);
+  box.color = [0.05, 0.035, 0.025];
+  box.box(0, 0.5, 0, 0.54, 0.025, 0.54);
+  group.add(scatter(box.build(), wood, planters.map(({ color: _, ...p }) => p), { small: true }));
+
+  // Blue arrows at the tips of the islands: keep left.
+  const sign = new GeoBuilder();
+  sign.color = [0.3, 0.31, 0.32];
+  sign.tube(0, 0, 0, 0.035, 0.035, 1.32, 10);
+  const plate = (r: number, z: number, color: readonly [number, number, number], back: boolean): void => {
+    sign.color = color;
+    const m = sign.vertex(0, 1.02, z, 0, 0, back ? -1 : 1);
+    for (let i = 0; i <= 28; i++) {
+      const a = (i / 28) * Math.PI * 2;
+      const k = sign.vertex(Math.sin(a) * r, 1.02 + Math.cos(a) * r, z, 0, 0, back ? -1 : 1);
+      if (i > 0) sign.idx.push(...(back ? [m, k - 1, k] : [m, k, k - 1]));
+    }
+  };
+  plate(0.3, 0.036, [0.3, 0.31, 0.32], true);
+  plate(0.3, 0.042, [0.75, 0.75, 0.75], false);
+  plate(0.284, 0.045, [0.008, 0.07, 0.36], false);
+  sign.color = [0.8, 0.8, 0.8];
+  // Seen from the front, the arrow points down to the left.
+  const arrow = (pts: readonly (readonly [number, number])[]): void => {
+    const k = pts.map(([u, v]) => sign.vertex(-(u + v) * 0.7071, 1.02 + (u - v) * 0.7071, 0.048, 0, 0, 1));
+    for (let i = 1; i < k.length - 1; i++) sign.idx.push(k[0]!, k[i]!, k[i + 1]!);
+  };
+  arrow([[-0.035, -0.19], [0.035, -0.19], [0.035, 0.06], [-0.035, 0.06]]);
+  arrow([[-0.12, 0.05], [0.12, 0.05], [0, 0.2]]);
+  group.add(scatter(sign.build(), solid(0xffffff, 0.35, 0, { vertexColors: true }), keepLeft, { small: true }));
 
   // Bus shelters: glass walls, thin roof, bench and a lit poster.
   const frame = new GeoBuilder();
@@ -237,9 +402,10 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
   }
   group.add(scatter(frame.build(), metal, shelters, { small: true }));
   group.add(
-    scatter(panes.build(), enhance(new THREE.MeshStandardMaterial({ color: 0x9fb8bd, roughness: 0.04, metalness: 0.2, transparent: true, opacity: 0.22, depthWrite: false }), { key: 'pane' }), shelters, { cast: false, small: true }),
-    scatter(poster.build(), enhance(new THREE.MeshStandardMaterial({ roughness: 0.2 }), {
+    scatter(panes.build(), lit({ key: 'rail', rough: 0.03, color: 0x0c1110, alpha: 0.16, surface: 'f0 = vec3(0.08); alpha += 0.5 * pow(1.0 - abs(dot(G, V)), 4.0);', options: GLASS }), shelters, { cast: false, small: true }),
+    scatter(poster.build(), lit({
       key: 'poster',
+      rough: 0.2,
       vertexPars: 'varying vec2 vPos2;',
       vertexMain: 'vPos2 = uv;',
       fragmentPars: 'varying vec2 vPos2;',
@@ -249,7 +415,7 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
         c = mix(c, vec3(0.96), smoothstep(0.3, 0.29, length((p - vec2(0.5, 0.58)) * vec2(1.0, 1.7))));
         float t = step(abs(p.y - 0.2), 0.02) * step(abs(p.x - 0.5), 0.34) + step(abs(p.y - 0.13), 0.01) * step(abs(p.x - 0.5), 0.24);
         c = mix(c, vec3(1.0), min(t, 1.0)); c *= c;
-        diffuseColor.rgb = c * 0.6; totalEmissiveRadiance += c * mix(0.25, 1.7, uNight); }`,
+        color = c * 0.6; glow = c * mix(0.25, 1.7, uNight); }`,
     }), shelters, { cast: false, small: true }),
   );
 
@@ -266,14 +432,15 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
     pole.box(0, y + 0.115, 0.4, 0.25, 0.014, 0.2, 0, false);
     for (const x of [-0.12, 0.12]) pole.box(x, y - 0.03, 0.39, 0.012, 0.15, 0.16, 0, false);
   }
-  group.add(scatter(pole.build(), metal, poles, { small: true }));
+  group.add(scatter(pole.build(), metal, poles, { small: true, cell: 260, reach: 300 }));
   const disc = new THREE.CircleGeometry(0.105, 20);
-  const lampMat = new THREE.ShaderMaterial({
-    vertexShader: 'varying vec3 vC; varying vec2 vP; void main(){ vC = instanceColor; vP = position.xy; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
-    fragmentShader: `varying vec3 vC; varying vec2 vP; void main(){ float d = length(vP) / 0.105;
+  const lampMat = plain(
+    'signal',
+    'varying vec3 vC; varying vec2 vP; void main(){ vC = instanceColor; vP = position.xy; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
+    `varying vec3 vC; varying vec2 vP; void main(){ float d = length(vP) / 0.105;
       vec2 g = abs(fract(vP * 62.0) - 0.5); float led = 0.65 + 0.6 * smoothstep(0.4, 0.1, length(g));
-      gl_FragColor = vec4(vC * led * (1.15 - 0.4 * d * d), 1.0); }`,
-  });
+      gl_FragColor = vec4(vC * led * (1.15 - 0.4 * d * d), 0.0); }`,
+  );
   const lamps = new THREE.InstancedMesh(disc, lampMat, heads.length * 3);
   lamps.frustumCulled = false;
   const m = new THREE.Matrix4();
@@ -301,46 +468,12 @@ export function buildStreet(c: CityLayout, colliders: ColliderMap, anisotropy: n
     if (changed && lamps.instanceColor) lamps.instanceColor.needsUpdate = true;
   };
   updateSignals(0);
-
-  bakeLamps(c, lights);
-  group.traverse((o) => {
-    o.updateMatrixWorld();
-    o.matrixAutoUpdate = false;
-  });
-  return { group, parking, pieces, updateSignals };
+  const reach = new Reach(group);
+  const update = (time: number, x: number, z: number): void => {
+    updateSignals(time);
+    reach.update(x, z);
+  };
+  return { group, parking, pieces, update };
 }
 const ON = [new THREE.Color(9, 0.35, 0.12), new THREE.Color(9, 3.4, 0.2), new THREE.Color(0.25, 7.5, 2.6)];
 const OFF = [new THREE.Color(0.05, 0.008, 0.006), new THREE.Color(0.05, 0.026, 0.006), new THREE.Color(0.006, 0.04, 0.02)];
-
-/** Draws the pools of light under the lamps into one map of the whole city. */
-function bakeLamps(c: CityLayout, lights: readonly { x: number; z: number; r: number; k: number }[]): void {
-  const S = 2048;
-  const pad = 40;
-  const x0 = c.bounds.x0 - pad;
-  const z0 = c.bounds.z0 - pad;
-  const w = c.bounds.x1 - c.bounds.x0 + pad * 2;
-  const d = c.bounds.z1 - c.bounds.z0 + pad * 2;
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = S;
-  const g = canvas.getContext('2d')!;
-  g.fillStyle = '#000';
-  g.fillRect(0, 0, S, S);
-  g.globalCompositeOperation = 'lighter';
-  for (const l of lights) {
-    const px = ((l.x - x0) / w) * S;
-    const pz = ((l.z - z0) / d) * S;
-    const r = (l.r / w) * S;
-    const gr = g.createRadialGradient(px, pz, 0, px, pz, r);
-    for (let i = 0; i <= 8; i++) {
-      const t = i / 8;
-      const f = Math.pow(1 / (1 + 3.2 * t * t), 1.5) * (1 - t * t) * l.k;
-      gr.addColorStop(t, `rgb(${String(Math.round(205 * f))},${String(Math.round(152 * f))},${String(Math.round(92 * f))})`);
-    }
-    g.fillStyle = gr;
-    g.fillRect(px - r, pz - r, r * 2, r * 2);
-  }
-  const t = new THREE.CanvasTexture(canvas);
-  t.flipY = false;
-  shared.uLampMap.value = t;
-  shared.uLampRect.value.set(x0, z0, 1 / w, 1 / d);
-}

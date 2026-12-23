@@ -1,27 +1,29 @@
 import * as THREE from 'three';
-import { enhance } from '../core/materials.ts';
+import type { Plan } from '../core/bake.ts';
+import { lit, solid } from '../core/lit.ts';
 import type { ColliderMap } from './colliders.ts';
 import { GeoBuilder, inset, rectOutline } from './geometry.ts';
 import { CORNER, CROSSING, KERB_H, LANE_W, MEDIAN_HALF, STOP_LINE, type CityLayout, type Road } from './layout.ts';
 
+/** Colour, and slope with roughness. */
+export interface Photo {
+  c: THREE.Texture;
+  n: THREE.Texture;
+}
 export interface GroundTextures {
-  asphalt: THREE.Texture;
-  asphaltN: THREE.Texture;
-  asphaltR: THREE.Texture;
-  paving: THREE.Texture;
-  pavingN: THREE.Texture;
-  pavingR: THREE.Texture;
-  grass: THREE.Texture;
-  grassN: THREE.Texture;
+  asphalt: Photo;
+  paving: Photo;
+  grass: Photo;
 }
 
 /** How far roads run on beyond the last junction, up to the barriers. */
 export const STUB = 70;
 
-export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: ColliderMap): THREE.Group {
+export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: ColliderMap, plan: Plan): THREE.Group {
   const group = new THREE.Group();
   const g = new GeoBuilder();
-  // aRoad: metres left of the middle, metres along the piece, its length, and its kind.
+  // aRoad: metres left of the middle, metres along the piece, its length, and its kind. At a junction:
+  // metres from its middle both ways, half its size along x, and 2 plus half its size along z / 1000.
   const patch = (x0: number, z0: number, x1: number, z1: number, at: (x: number, z: number) => [number, number, number, number]) => {
     const p = [[x0, z1], [x1, z1], [x1, z0], [x0, z0]].map(([x, z]) => {
       const k = g.vertex(x as number, 0, z as number, 0, 1, 0, x, z);
@@ -52,11 +54,9 @@ export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: Collid
     for (const b of c.zRoads) {
       const hx = a.half + CORNER;
       const hz = b.half + CORNER;
-      patch(a.pos - hx, b.pos - hz, a.pos + hx, b.pos + hz, (x, z) => [x - a.pos, z - b.pos, hx, 2]);
+      patch(a.pos - hx, b.pos - hz, a.pos + hx, b.pos + hz, (x, z) => [x - a.pos, z - b.pos, hx, 2 + hz / 1000]);
     }
-  const road = new THREE.Mesh(g.build(), roadMaterial(tex));
-  road.receiveShadow = true;
-  group.add(road);
+  group.add(new THREE.Mesh(g.build(), roadMaterial(tex)));
 
   // --- Pavements: a slab per block with a stone kerb, and planted islands along the avenues.
   const walk = new GeoBuilder();
@@ -69,16 +69,18 @@ export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: Collid
     const { x0, z0, x1, z1 } = b.rect;
     const edge = rectOutline(x0, z0, x1, z1, CORNER, 8);
     const inner = inset(edge, 0.32);
-    stone(0.62);
+    stone(0.4);
     kerb.skirt(edge, -0.02, KERB_H);
     kerb.ring(edge, inner, KERB_H);
     walk.cap(inner, KERB_H);
+    plan.top(edge, KERB_H, [0.3, 0.29, 0.27]);
     if (b.use === 'park') {
       const lawn = rectOutline(x0 + b.walk.x0, z0 + b.walk.z0, x1 - b.walk.x1, z1 - b.walk.z1, 3);
-      stone(0.5);
+      stone(0.36);
       kerb.skirt(lawn, KERB_H, KERB_H + 0.12);
       kerb.ring(lawn, inset(lawn, 0.2), KERB_H + 0.12);
       green.cap(inset(lawn, 0.2), KERB_H + 0.1);
+      plan.top(lawn, KERB_H + 0.12, LAWN);
     }
   }
   const island = (r: Road, cross: readonly Road[]): void => {
@@ -93,15 +95,33 @@ export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: Collid
         r.axis === 'z'
           ? rectOutline(r.pos - w, s0, r.pos + w, s1, w * 0.95, 6)
           : rectOutline(s0, r.pos - w, s1, r.pos + w, w * 0.95, 6);
-      stone(0.6);
+      stone(0.4);
       kerb.skirt(o, -0.02, KERB_H + 0.03);
       const n = inset(o, 0.26);
       kerb.ring(o, n, KERB_H + 0.03);
       green.cap(n, KERB_H + 0.02);
+      plan.top(n, KERB_H + 0.03, LAWN);
     });
   };
   for (const r of c.xRoads) island(r, c.zRoads);
   for (const r of c.zRoads) island(r, c.xRoads);
+
+  // --- Studded slabs where people cross.
+  walk.color = [0.56, 0.42, 0.2];
+  const mid = (CROSSING.from + CROSSING.to) / 2;
+  const wide = CROSSING.to - CROSSING.from;
+  const studs = (r: Road, cross: readonly Road[]): void => {
+    for (const a of cross)
+      for (const side of [-1, 1])
+        for (const end of [-1, 1]) {
+          const along = a.pos + end * (a.half + CORNER + mid);
+          const across = r.pos + side * (r.half + 0.32 + 0.6);
+          const [x, z, w, d] = r.axis === 'z' ? [across, along, 1.2, wide] : [along, across, wide, 1.2];
+          walk.cap(rectOutline(x - w / 2, z - d / 2, x + w / 2, z + d / 2), KERB_H + 0.004);
+        }
+  };
+  for (const r of c.xRoads) studs(r, c.zRoads);
+  for (const r of c.zRoads) studs(r, c.xRoads);
 
   // --- Concrete barriers where the city ends.
   stone(0.5);
@@ -125,174 +145,254 @@ export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: Collid
 
   const add = (b: GeoBuilder, m: THREE.Material, cast = false): void => {
     const mesh = new THREE.Mesh(b.build(), m);
-    mesh.receiveShadow = true;
     mesh.castShadow = cast;
     group.add(mesh);
   };
   add(walk, pavingMaterial(tex));
-  add(kerb, enhance(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 }), {
-    key: 'kerb',
-    surface: `diffuseColor.rgb *= 0.72 + 0.4 * fbm(vWPos.xz * 1.7 + vWPos.y) ;
-      float jt = min(abs(fract(vWPos.x) - 0.5), abs(fract(vWPos.z) - 0.5));
-      diffuseColor.rgb *= 1.0 - 0.25 * smoothstep(0.012, 0.004, abs(jt - 0.0));`,
-    occlusion: '0.75',
-  }), true);
+  add(
+    kerb,
+    lit({
+      key: 'kerb',
+      vertexColors: true,
+      rough: 0.85,
+      surface: /* glsl */ `
+      float seam = min(abs(fract(vWPos.x) - 0.5), abs(fract(vWPos.z) - 0.5)), low = smoothstep(0.1, 0.0, vWPos.y);
+      vec2 stone = floor(vWPos.xz + 0.5);
+      color *= (0.6 + 0.45 * fbm(vWPos.xz * 1.9 + vWPos.y * 3.0)) * (0.84 + 0.32 * hash21(stone)) * (0.86 + 0.28 * vnoise((vWPos.xz + vWPos.y) * 120.0)) * (1.0 - 0.5 * smoothstep(0.012, 0.004, seam)) * (1.0 - 0.35 * low);
+      occ = 1.0 - 0.4 * low;`,
+    }),
+    true,
+  );
   add(green, grassMaterial(tex));
 
   // Dark ground under everything, so no gap ever shows the sky.
-  const base = new THREE.Mesh(
-    new THREE.PlaneGeometry(6000, 6000).rotateX(-Math.PI / 2),
-    enhance(new THREE.MeshStandardMaterial({ color: 0x55585a, roughness: 0.95 }), { key: 'plain' }),
-  );
+  const base = new THREE.Mesh(new THREE.PlaneGeometry(6000, 6000).rotateX(-Math.PI / 2), solid(0x4c4e50, 0.95));
   base.position.y = -0.06;
   group.add(base);
   return group;
 }
+const LAWN = [0.07, 0.11, 0.035] as const;
 
-function roadMaterial(t: GroundTextures): THREE.MeshStandardMaterial {
-  const n = (v: number): string => v.toFixed(3);
-  return enhance(new THREE.MeshStandardMaterial({ roughness: 1 }), {
+const n = (v: number): string => v.toFixed(3);
+const BAND = /* glsl */ `
+float band(float v, float c, float hw, float f){ return clamp((hw - abs(v - c)) / max(f, 1e-4) + 0.5, 0.0, 1.0) * min(1.0, 2.0 * hw / max(f, 1e-4)); }
+// Slope of a ground photo in the world, from a picture whose rows run along +z.
+vec2 slopeOf(vec3 t){ return (t.xy * 2.0 - 1.0) * vec2(1.0, -1.0); }`;
+
+function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
+  return lit({
     key: 'road',
-    uniforms: { uA: { value: t.asphalt }, uAN: { value: t.asphaltN }, uAR: { value: t.asphaltR } },
+    rough: 0.9,
+    uniforms: { uA: { value: t.asphalt.c }, uAN: { value: t.asphalt.n } },
     vertexPars: 'attribute vec4 aRoad; varying vec3 vRoad; flat varying float vKind;',
     vertexMain: 'vRoad = aRoad.xyz; vKind = aRoad.w;',
     fragmentPars: /* glsl */ `
       varying vec3 vRoad; flat varying float vKind;
-      uniform sampler2D uA, uAN, uAR;
-      // The photo has long cracks. Only the sound part of it is used, mirrored to and fro; z tells which way round.
-      vec3 sound(vec2 uv){ float m = mod(uv.x / 0.31, 2.0); return vec3(0.17 + 0.31 * (1.0 - abs(m - 1.0)), uv.y, m < 1.0 ? 1.0 : -1.0); }
-      float band(float v, float c, float hw, float f){ return clamp((hw - abs(v - c)) / max(f, 1e-4) + 0.5, 0.0, 1.0) * min(1.0, 2.0 * hw / max(f, 1e-4)); }`,
+      uniform sampler2D uA, uAN;
+      ${BAND}
+      float boxed(vec2 p, vec2 c, vec2 h){ vec2 d = abs(p - c) - h; return max(d.x, d.y); }
+      // Distance to a crack that wanders across the road (along q.x), one in every cell of q.y; z of the hash decides how many there are.
+      float crack(vec2 q, float cell, float seed, float keep){
+        float c = floor(q.y / cell); vec3 h = hash23(vec2(c + 0.5, seed));
+        if (h.z > keep) return 9.0;
+        float y = (c + 0.25 + 0.5 * h.x) * cell + (vnoise(vec2(q.x * 0.5, c * 3.7 + seed)) - 0.5) * 0.36 * cell + (vnoise(vec2(q.x * 2.9, c + seed)) - 0.5) * 0.2 + (vnoise(vec2(q.x * 11.0, c - seed)) - 0.5) * 0.05;
+        // It starts somewhere and ends somewhere, getting thinner.
+        return abs(q.y - y) + 0.05 * smoothstep(0.75, 1.0, abs(q.x - (h.y - 0.5) * 9.0) / (2.5 + 5.0 * fract(h.y * 7.3)));
+      }
+      // Arrow on the road, 4.4 m long: straight on, with a branch to the side (+1 or -1).
+      float arrow(vec2 p, float side){
+        float d = boxed(p, vec2(0.0, 1.5), vec2(0.07, 1.5));
+        d = min(d, max(max(3.0 - p.y, p.y - 4.4), (abs(p.x) - 0.36 * (4.4 - p.y) / 1.4) * 0.9));
+        vec2 q = vec2(p.x * side, p.y);
+        d = min(d, boxed(q, vec2(0.26, 1.72), vec2(0.26, 0.09)));
+        return min(d, max(max(0.52 - q.x, q.x - 1.02), (abs(q.y - 1.72) - 0.62 * (1.02 - q.x)) * 0.8));
+      }`,
     surface: /* glsl */ `
     {
       vec2 w = vWPos.xz;
-      float big = fbm(w * 0.035), mid = fbm(w * 0.4);
-      // Two copies of the texture, blended by noise, so no repeat shows.
-      vec2 ua = w / 3.1, ub = mat2(0.8, -0.6, 0.6, 0.8) * w / 4.3;
+      const mat2 R = mat2(0.8, -0.6, 0.6, 0.8);
+      float big = fbm(w * 0.035), mid = fbm(w * 0.4), fine = vnoise(w * 2.7);
+      // Two copies of the photo, blended by noise, so no repeat shows. It is mirrored to and fro across.
+      vec2 rb = R * w, ua = vec2(w.x / 0.961, w.y / 3.1), ub = vec2(rb.x / 1.333, rb.y / 4.3);
       float k = smoothstep(0.35, 0.65, vnoise(w * 0.27));
-      vec2 ax = dFdx(ua), ay = dFdy(ua), bx = dFdx(ub), by = dFdy(ub);
-      vec3 sa = sound(ua), sb = sound(ub);
-      vec3 a = mix(textureGrad(uA, sa.xy, ax, ay).rgb, textureGrad(uA, sb.xy, bx, by).rgb, k);
-      vec3 nm = mix((textureGrad(uAN, sa.xy, ax, ay).xyz * 2.0 - 1.0) * vec3(sa.z, 1.0, 1.0),
-                    (textureGrad(uAN, sb.xy, bx, by).xyz * 2.0 - 1.0) * vec3(sb.z, 1.0, 1.0), k);
-      float rg = mix(textureGrad(uAR, sa.xy, ax, ay).g, textureGrad(uAR, sb.xy, bx, by).g, k);
+      vec3 a = mix(texture2D(uA, ua).rgb, texture2D(uA, ub).rgb, k), na = texture2D(uAN, ua).xyz, nb = texture2D(uAN, ub).xyz;
+      vec2 sl = mix(slopeOf(na) * vec2(1.0 - 2.0 * mod(floor(ua.x), 2.0), 1.0), (slopeOf(nb) * vec2(1.0 - 2.0 * mod(floor(ub.x), 2.0), 1.0)) * R, k);
+      float rg = mix(na.z, nb.z, k), lum = dot(a, vec3(0.333));
       float lat = vRoad.x, lon = vRoad.y, len = vRoad.z, al = abs(lat);
-      float fa = fwidth(lat), fo = fwidth(lon);
-      bool stub = vKind > 3.5; float kind = stub ? vKind - 4.0 : vKind;
+      float fa = fwidth(lat), fo = fwidth(lon), px = max(fwidth(w.x), fwidth(w.y));
+      bool stub = vKind > 3.5; float kind = floor(stub ? vKind - 4.0 : vKind);
       bool cross_ = kind > 1.5;
+      float half_ = kind < 0.5 ? ${n(MEDIAN_HALF + 2 * LANE_W + 0.5)} : 6.0;
+      // How far it is to the kerb.
+      float edge = cross_ ? length(vec2(len, fract(vKind) * 1000.0) - abs(vRoad.xy)) - ${n(CORNER)} : half_ - al;
 
-      vec3 col = a * mix(0.55, 0.86, big + 0.25 * mid);
-      // Tyres polish two strips in every lane; oil darkens the middle.
+      // Weathered asphalt: stones show pale, the binder between them dark.
+      vec3 col = mix(vec3(lum), a, 0.6) * mix(0.5, 0.8, big + 0.3 * mid) * mix(0.92, 1.06, fine);
+      float along = 0.0, oil = 0.0;
       if (!cross_) {
+        // Tyres polish two strips in every lane; oil darkens the middle, most of all before the lights.
         float lc = kind < 0.5 ? mod(al - ${n(MEDIAN_HALF)}, ${n(LANE_W)}) - ${n(LANE_W / 2)} : al - 1.75;
-        float tr = exp(-pow((abs(lc) - 0.82) / 0.3, 2.0));
-        col *= 1.0 - 0.12 * tr - 0.14 * exp(-pow(lc / 0.4, 2.0)) * (0.4 + big);
-        rg -= 0.13 * tr;
+        along = exp(-pow((abs(lc) - 0.8) / 0.33, 2.0)) * (0.7 + 0.5 * vnoise(vec2(lat * 1.7, lon * 0.06)));
+        float wait_ = stub ? 0.0 : smoothstep(34.0, 6.0, lat > 0.0 ? len - lon : lon);
+        oil = exp(-pow(lc / 0.42, 2.0)) * (0.25 + 0.75 * wait_) * smoothstep(0.25, 0.7, vnoise(vec2(lat * 2.0, lon * 0.35)) * 0.6 + mid * 0.7);
+        // Seams where the machine laid one strip beside the next.
+        float seam = kind < 0.5 ? band(al, ${n(MEDIAN_HALF + LANE_W + 0.16)}, 0.008, fa) : band(lat, 0.17, 0.008, fa);
+        col *= 1.0 - 0.45 * seam;
+      } else {
+        // Turning cars leave a smooth dark field in the middle of a junction.
+        along = 0.5 * smoothstep(1.0, 8.0, edge) * (0.5 + 0.7 * big);
+        oil = 0.2 * smoothstep(3.0, 9.0, edge) * smoothstep(0.15, 0.95, mid + 0.15 * fine);
       }
-      // Repairs: darker patches with a sealed edge.
-      vec2 pc = floor(w / 11.0), pf = fract(w / 11.0) * 11.0;
+      col *= (1.0 - 0.13 * along) * (1.0 - 0.34 * oil);
+      rg -= 0.17 * along + 0.16 * oil;
+      // Repairs: patches of newer, darker asphalt with a sealed edge.
+      vec2 pc = floor(w / 13.0), pf = fract(w / 13.0) * 13.0;
       vec3 ph = hash23(pc);
-      if (ph.x > 0.62) {
-        vec2 c0 = 2.5 + 6.0 * ph.yz, hs = vec2(0.7 + 1.6 * ph.y, 0.6 + 1.9 * ph.z);
-        vec2 dd = hs - abs(pf - c0);
-        float e = min(dd.x, dd.y);
-        col *= 1.0 - 0.24 * smoothstep(0.0, 0.03, e);
-        col *= 1.0 - 0.5 * smoothstep(0.05, 0.0, abs(e - 0.02));
+      if (ph.x > 0.6) {
+        bool trench = ph.x > 0.86;
+        vec2 hs = trench ? (ph.y > 0.5 ? vec2(0.45, 5.4) : vec2(5.4, 0.45)) : vec2(0.7 + 1.5 * ph.y, 0.6 + 1.9 * ph.z);
+        vec2 dd = hs - abs(pf - (trench ? vec2(6.5) : 3.4 + 6.0 * ph.yz)) + 0.02 * (vnoise(w * 6.0) - 0.5);
+        float e = min(dd.x, dd.y), in_ = smoothstep(-px, px, e);
+        col = mix(col, col * (ph.z > 0.5 ? 0.66 : 1.22) * vec3(0.98, 1.0, 1.03), in_);
+        float tar = band(e, 0.0, 0.035, px) * (0.55 + 0.45 * fine);
+        col = mix(col, vec3(0.012), tar * 0.85); rg = mix(rg, 0.42, tar); sl *= 1.0 - 0.8 * tar;
       }
-      // Cracks.
-      float cr = abs(vnoise(w * 0.55 + 3.0 * vnoise(w * 1.3)) - 0.5);
-      col *= 1.0 - 0.34 * smoothstep(0.008, 0.001, cr) * smoothstep(0.78, 0.9, big + 0.2);
+      // Cracks run roughly along or across the road. Old ones are filled with tar.
+      vec2 rq = cross_ ? w : vec2(lat, lon); float ps = cross_ ? 5.0 : floor(len * 3.0 + 0.5) + step(0.5, kind) * 40.0, part = floor(lon / 31.0) * 7.0;
+      vec2 rl = vec2(rq.y - (floor(rq.y / 31.0) + 0.5) * 31.0, rq.x); rl.x *= 0.42;
+      float cw = max(px * 0.45, 1e-4), age = smoothstep(0.3, 0.62, fbm(w * 0.045 + 40.0));
+      float cd = min(crack(rq, 9.7, ps, 0.5), crack(rl, 3.3, ps + part + 3.0, 0.34)), hw = 0.011 + 0.012 * fine;
+      float fill = clamp((hw - cd) / cw + 0.5, 0.0, 1.0) * min(1.0, 2.0 * hw / cw) * step(0.2, age);
+      col = mix(col, vec3(0.014), 0.82 * fill); rg = mix(rg, 0.4, fill); sl *= 1.0 - 0.7 * fill;
+      float td = min(crack(rq, 4.3, ps + 11.0, 0.42), crack(rl, 1.9, ps + part + 17.0, 0.4));
+      col *= 1.0 - 0.62 * clamp((0.0032 - td) / cw + 0.5, 0.0, 1.0) * min(1.0, 0.0064 / cw) * age;
 
       // --- paint
-      float paint = 0.0; float yellow = 0.0;
+      float paint = 0.0, yellow = 0.0;
       if (!cross_) {
-        float half_ = kind < 0.5 ? ${n(MEDIAN_HALF + 2 * LANE_W + 0.5)} : 6.0;
-        float a0 = stub ? 1e3 : lon, a1 = stub ? 1e3 : len - lon;
-        float ends = min(a0, a1);
-        float body = smoothstep(${n(STOP_LINE)} - 0.05, ${n(STOP_LINE)} + 0.05, ends);
+        float a0 = stub ? 1e3 : lon, a1 = stub ? 1e3 : len - lon, ends = min(a0, a1);
+        float toEnd = lat > 0.0 ? a1 : a0, body = smoothstep(${n(STOP_LINE)} - 0.05, ${n(STOP_LINE)} + 0.05, ends);
         if (kind < 0.5) {
           float dash = clamp((1.0 - abs(mod(lon, 6.0) - 3.0)) / max(fo, 1e-3) + 0.5, 0.0, 1.0);
           paint = band(al, ${n(MEDIAN_HALF + LANE_W)}, 0.06, fa) * mix(dash, 1.0, smoothstep(24.0, 23.9, ends)) * body;
           paint = max(paint, band(al, ${n(MEDIAN_HALF + 0.14)}, 0.06, fa) * body);
-          yellow = max(band(al, half_ - 0.22, 0.05, fa), band(al, half_ - 0.42, 0.05, fa)) * step(1.0, ends);
+          yellow = max(band(edge, 0.52, 0.045, fa), band(edge, 0.7, 0.045, fa)) * step(1.0, ends);
+          // Arrows before the lights: the outer lane may also turn left, the inner one right.
+          bool outer = al > ${n(MEDIAN_HALF + LANE_W)};
+          vec2 ap = vec2((al - (outer ? ${n(MEDIAN_HALF + 1.5 * LANE_W)} : ${n(MEDIAN_HALF + 0.5 * LANE_W)})), 17.4 - toEnd);
+          if (ap.y > -0.2 && ap.y < 4.6) paint = max(paint, clamp(-arrow(ap, outer ? 1.0 : -1.0) / max(max(fa, fo), 1e-3) + 0.5, 0.0, 1.0));
         } else {
           float dash = clamp((1.5 - abs(mod(lon, 6.0) - 3.0)) / max(fo, 1e-3) + 0.5, 0.0, 1.0);
           paint = band(al, 0.0, 0.06, fa) * mix(dash, 1.0, smoothstep(20.0, 19.9, ends)) * body;
           // Parking bays.
-          float inBay = step(${n(9)}, ends);
-          float bl = mod(ends - 9.0, 6.2);
+          float inBay = step(9.0, ends), bl = mod(ends - 9.0, 6.2);
           paint = max(paint, band(al, 3.55, 0.05, fa) * inBay * step(abs(bl - 3.1), 2.9));
-          paint = max(paint, band(min(bl, 6.2 - bl), 0.0, 0.05, fo) * inBay * step(3.5, al));
-          yellow = band(al, half_ - 0.22, 0.05, fa) * step(1.0, ends) * (1.0 - inBay);
+          paint = max(paint, band(min(bl, 6.2 - bl), 0.0, 0.05, fo) * inBay * step(3.5, al) * step(0.36, edge));
+          yellow = band(edge, 0.52, 0.045, fa) * step(1.0, ends) * (1.0 - inBay);
         }
         // Stop lines, only on the side that drives towards the junction (left-hand traffic).
-        float lane = step(kind < 0.5 ? ${n(MEDIAN_HALF + 0.2)} : 0.12, al) * step(al, half_ - 0.5);
-        paint = max(paint, band(lat > 0.0 ? a1 : a0, ${n(STOP_LINE - 0.2)}, 0.2, fo) * lane);
+        float lane = step(kind < 0.5 ? ${n(MEDIAN_HALF + 0.2)} : 0.12, al) * step(0.5, edge);
+        paint = max(paint, band(toEnd, ${n(STOP_LINE - 0.2)}, 0.2, fo) * lane);
         // Zebra crossings.
         float zebra = clamp((0.27 - abs(mod(lat + 0.5, 1.08) - 0.54)) / max(fa, 1e-3) + 0.5, 0.0, 1.0);
         zebra = mix(zebra, 0.5, smoothstep(0.3, 0.9, fa));
-        paint = max(paint, zebra * step(${n(CROSSING.from)}, ends) * step(ends, ${n(CROSSING.to)}) * step(al, half_ - 0.35));
+        paint = max(paint, zebra * smoothstep(${n(CROSSING.from)} - fo, ${n(CROSSING.from)} + fo, ends) * smoothstep(${n(CROSSING.to)} + fo, ${n(CROSSING.to)} - fo, ends) * step(0.4, edge));
       }
-      float worn = smoothstep(0.28, 0.5, fbm(w * 3.3) + 0.35 * (a.r / 0.3) - 0.12);
-      float pk = max(paint, yellow) * mix(0.55, 0.96, worn);
-      vec3 pc3 = mix(vec3(0.72,0.72,0.69), vec3(0.7,0.47,0.06), step(paint, yellow - 0.01));
-      col = mix(col, pc3 * (0.8 + 0.25 * mid), pk);
-      rg = mix(rg, 0.55, pk);
+      // Paint wears off the tops of the stones first, and fastest under the tyres.
+      float worn = smoothstep(0.3, 0.62, fbm(w * 2.6) + 0.55 * (1.0 - lum / 0.32) + 0.22 - 0.2 * along - 0.12 * oil);
+      float pk = max(paint, yellow) * mix(0.32, 0.96, worn);
+      vec3 ink = mix(vec3(0.66, 0.66, 0.63), vec3(0.62, 0.4, 0.045), step(paint, yellow - 0.01));
+      col = mix(col, ink * (0.74 + 0.3 * mid) * (1.0 - 0.22 * along) * mix(0.9, 1.0, fine), pk);
+      rg = mix(rg, 0.58, pk); sl *= 1.0 - 0.45 * pk;
 
-      // Manhole covers.
+      // Concrete gutter with drains; dirt gathers along the kerb.
+      float gut = clamp((0.3 - edge) / max(px, 1e-4) + 0.5, 0.0, 1.0);
+      float dirt = exp(-max(edge, 0.0) * 1.9) * (0.35 + 0.9 * fbm(w * 0.8));
+      if (gut > 0.0) {
+        float run = cross_ ? w.x + w.y : lon;
+        vec3 gc = vec3(0.3, 0.295, 0.28) * (0.62 + 0.55 * fbm(w * 1.9)) * (1.0 - 0.5 * band(mod(run, 3.0), 1.5, 0.007, fo));
+        float dl = mod(lon, 31.0) - 11.0;
+        if (!cross_ && abs(dl) < 0.32) {
+          float bars = smoothstep(0.35, 0.65, abs(fract(dl / 0.055) - 0.5) * 2.0);
+          gc = abs(dl) > 0.27 || edge > 0.26 ? vec3(0.05) : mix(vec3(0.004), vec3(0.075, 0.07, 0.065), mix(bars, 0.5, smoothstep(0.02, 0.05, fo)));
+          rg = 0.5;
+        }
+        col = mix(col, gc, gut); rg = mix(rg, 0.85, gut * 0.8); sl *= 1.0 - 0.6 * gut;
+        col *= 1.0 - 0.5 * band(edge, 0.3, 0.008, px);
+      }
+      col = mix(col, vec3(0.06, 0.052, 0.042), clamp(dirt * 0.62, 0.0, 0.75));
+      rg = mix(rg, 0.95, clamp(dirt, 0.0, 1.0));
+
+      // Covers over the pipes.
       vec2 mc = floor(w / 23.0); vec3 mh = hash23(mc + 5.0);
       vec2 md = (fract(w / 23.0) - (0.2 + 0.6 * mh.xy)) * 23.0;
       float mr = length(md);
-      if (mh.z > 0.45 && mr < 0.42) {
-        float ring = smoothstep(0.02, 0.0, abs(mr - 0.36));
-        float grid = step(0.35, abs(fract(md.x * 9.0) - 0.5) + abs(fract(md.y * 9.0) - 0.5));
-        col = mix(vec3(0.075), vec3(0.03), max(ring, 0.6 * grid)) * (mr > 0.4 ? 0.4 : 1.0);
-        rg = 0.45; metalnessFactor = 0.7;
+      if (mh.z > 0.45 && mr < 0.62 && edge > 1.0) {
+        float in_ = smoothstep(0.42 + px, 0.42 - px, mr), rim = band(mr, 0.375, 0.012, px);
+        vec2 cell = abs(fract(md * 11.0) - 0.5);
+        float stud = smoothstep(0.32, 0.26, max(cell.x, cell.y)) * smoothstep(0.02, 0.008, px) * step(mr, 0.35);
+        col = mix(col * (1.0 - 0.35 * smoothstep(0.62, 0.45, mr)), mix(vec3(0.05, 0.047, 0.044), vec3(0.11, 0.105, 0.1), stud) * (1.0 - 0.7 * rim), in_);
+        rg = mix(rg, 0.46, in_); metal = 0.6 * in_; sl = mix(sl, (fract(md * 11.0) - 0.5) * stud * 0.6, in_);
       }
-      diffuseColor.rgb = col;
-      roughnessFactor = clamp(rg, 0.3, 1.0);
-      float nk = smoothstep(0.05, 0.008, fa + fo) * (1.0 - 0.6 * pk);
-      vec3 nW = normalize(vec3(nm.x * nk, 1.0, -nm.y * nk));
-      normal = normalize((viewMatrix * vec4(nW, 0.0)).xyz);
+      color = col;
+      float nk = smoothstep(0.06, 0.006, px);
+      // Asphalt is never quite level, so its dull shine is uneven.
+      sl = sl * nk + (vec2(vnoise(w * 0.7), vnoise(w * 0.7 + 31.0)) - 0.5) * 0.02;
+      rough = clamp(rg + 0.06 * (1.0 - nk), 0.3, 1.0);
+      N = normalize(vec3(sl.x, 1.0, sl.y));
+      occ = 1.0 - 0.45 * exp(-max(edge, 0.0) * 9.0);
     }`,
-    occlusion: '0.82',
   });
 }
 
-function pavingMaterial(t: GroundTextures): THREE.MeshStandardMaterial {
-  return enhance(new THREE.MeshStandardMaterial({ roughness: 1 }), {
+function pavingMaterial(t: GroundTextures): THREE.ShaderMaterial {
+  return lit({
     key: 'paving',
-    uniforms: { uA: { value: t.paving }, uAN: { value: t.pavingN }, uAR: { value: t.pavingR } },
-    fragmentPars: 'uniform sampler2D uA, uAN, uAR;',
+    vertexColors: true,
+    uniforms: { uA: { value: t.paving.c }, uAN: { value: t.paving.n } },
+    fragmentPars: `uniform sampler2D uA, uAN; ${BAND}`,
     surface: /* glsl */ `
     {
-      vec2 w = vWPos.xz, u = w / 2.8;
-      vec3 a = texture2D(uA, u).rgb;
-      vec3 nm = texture2D(uAN, u).xyz * 2.0 - 1.0;
-      float big = fbm(w * 0.09), spots = smoothstep(0.62, 0.7, vnoise(w * 3.1));
-      diffuseColor.rgb = a * (0.72 + 0.5 * big) * (1.0 - 0.18 * spots);
-      roughnessFactor = clamp(texture2D(uAR, u).g, 0.35, 1.0);
-      float nk = smoothstep(0.05, 0.008, fwidth(w.x) + fwidth(w.y));
-      normal = normalize((viewMatrix * vec4(normalize(vec3(nm.x * nk, 1.0, -nm.y * nk)), 0.0)).xyz);
+      vec2 w = vWPos.xz, u = w / 2.8; float px = max(fwidth(w.x), fwidth(w.y));
+      vec3 a = texture2D(uA, u).rgb, nm = texture2D(uAN, u).xyz;
+      float big = fbm(w * 0.09), mid = fbm(w * 0.7);
+      color = a * (0.62 + 0.5 * big) * mix(vec3(1.0), vec3(0.93, 0.95, 1.0), big);
+      // Old stains, and chewing gum trodden flat.
+      color *= 1.0 - 0.28 * smoothstep(0.52, 0.72, mid);
+      vec2 gc = floor(w / 0.55); vec3 gh = hash23(gc);
+      float gum = smoothstep(0.024 + px, 0.018, length(w - (gc + 0.2 + 0.6 * gh.xy) * 0.55)) * step(0.66, gh.z) * smoothstep(0.03, 0.01, px);
+      color *= 1.0 - 0.42 * gum;
+      rough = clamp(nm.z + 0.05, 0.4, 1.0);
+      vec2 sl = slopeOf(nm);
+      if (vTint.b < 0.9) {
+        // Raised studs that people who cannot see feel with their feet at a crossing.
+        vec2 c = fract(w / 0.0667) - 0.5, tile = fract(w / 0.4);
+        float r = length(c), stud = smoothstep(0.36, 0.26, r), show = smoothstep(0.02, 0.006, px);
+        color = vTint * (0.75 + 0.35 * mid) * (1.0 - 0.45 * max(band(tile.x, 0.0, 0.012, px / 0.4), band(tile.y, 0.0, 0.012, px / 0.4)));
+        color *= mix(1.0, 0.9 + 0.2 * stud, show);
+        sl = c / max(r, 1e-3) * smoothstep(0.2, 0.3, r) * smoothstep(0.4, 0.33, r) * 0.9 * show;
+        rough = 0.8;
+      }
+      float nk = smoothstep(0.05, 0.006, px);
+      N = normalize(vec3(sl.x * nk, 1.0, sl.y * nk));
     }`,
-    occlusion: '0.7',
   });
 }
 
-function grassMaterial(t: GroundTextures): THREE.MeshStandardMaterial {
-  return enhance(new THREE.MeshStandardMaterial({ roughness: 0.95 }), {
+function grassMaterial(t: GroundTextures): THREE.ShaderMaterial {
+  return lit({
     key: 'grass',
-    uniforms: { uA: { value: t.grass }, uAN: { value: t.grassN } },
-    fragmentPars: 'uniform sampler2D uA, uAN;',
+    uniforms: { uA: { value: t.grass.c }, uAN: { value: t.grass.n } },
+    fragmentPars: `uniform sampler2D uA, uAN; ${BAND}`,
     surface: /* glsl */ `
     {
-      vec2 w = vWPos.xz;
-      float k = smoothstep(0.35, 0.65, vnoise(w * 0.3));
-      vec3 a = mix(texture2D(uA, w / 2.1).rgb, texture2D(uA, mat2(0.8,-0.6,0.6,0.8) * w / 3.0).rgb, k);
-      vec3 nm = texture2D(uAN, w / 2.1).xyz * 2.0 - 1.0;
-      diffuseColor.rgb = a * vec3(0.55, 0.92, 0.42) * (0.65 + 0.7 * fbm(w * 0.12));
-      float nk = smoothstep(0.06, 0.01, fwidth(w.x) + fwidth(w.y));
-      normal = normalize((viewMatrix * vec4(normalize(vec3(nm.x * nk, 1.0, -nm.y * nk)), 0.0)).xyz);
+      vec2 w = vWPos.xz; const mat2 R = mat2(0.8, -0.6, 0.6, 0.8);
+      float k = smoothstep(0.35, 0.65, vnoise(w * 0.3)), big = fbm(w * 0.12);
+      vec3 a = mix(texture2D(uA, w / 2.1).rgb, texture2D(uA, R * w / 3.0).rgb, k), nm = mix(texture2D(uAN, w / 2.1).xyz, texture2D(uAN, R * w / 3.0).xyz, k);
+      color = mix(vec3(dot(a, vec3(0.333))), a, 0.8) * mix(vec3(0.4, 0.62, 0.3), vec3(0.52, 0.6, 0.34), smoothstep(0.45, 0.7, big)) * (0.42 + 0.48 * big);
+      float nk = smoothstep(0.06, 0.008, max(fwidth(w.x), fwidth(w.y)));
+      vec2 sl = slopeOf(nm) * nk;
+      N = normalize(vec3(sl.x, 1.0, sl.y)); rough = 0.95; f0 = vec3(0.018);
     }`,
-    occlusion: '0.8',
   });
 }

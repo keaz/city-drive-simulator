@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
-import { enhance } from '../core/materials.ts';
+import { GLASS, lit } from '../core/lit.ts';
+import { CAST, type Cast } from '../core/shadows.ts';
+import { underAt, underMesh } from '../traffic/carModels.ts';
 import { Dashboard } from './dashboard.ts';
 import { NameBadge } from './nameBadge.ts';
 import { CAR, type CarPhysics } from './physics.ts';
@@ -37,93 +39,77 @@ export class PlayerCar {
   private readonly wheels: Wheel[] = [];
   private steering: THREE.Object3D | null = null;
   private readonly steeringRest = new THREE.Quaternion();
-  private readonly brakeLights: THREE.MeshStandardMaterial[] = [];
-  private readonly headLights: THREE.MeshStandardMaterial[] = [];
-  private readonly signals: THREE.MeshStandardMaterial[] = [];
-  private readonly paints: THREE.MeshPhysicalMaterial[][] = [[], []];
-  private readonly materials = new Set<THREE.MeshStandardMaterial>();
+  private readonly brakeLights: Lamp[] = [];
+  private readonly headLights: Lamp[] = [];
+  private readonly signals: Lamp[] = [];
+  private readonly paints: THREE.ShaderMaterial[][] = [[], []];
   private readonly badge: NameBadge;
   readonly dashboard = new Dashboard();
   readonly now = new THREE.Matrix4();
   readonly before = new THREE.Matrix4();
 
-  static async load(manager: THREE.LoadingManager): Promise<PlayerCar> {
-    const loader = new GLTFLoader(manager);
+  /** `mirror` is the live picture of the surroundings that paint and glass show. */
+  static async load(mirror: { value: THREE.Texture }): Promise<PlayerCar> {
+    const loader = new GLTFLoader();
     loader.setMeshoptDecoder(MeshoptDecoder);
     const gltf = await loader.loadAsync(`${import.meta.env.BASE_URL}assets/car.glb`);
-    return new PlayerCar(gltf.scene);
+    return new PlayerCar(gltf.scene, mirror);
   }
 
-  private constructor(model: THREE.Group) {
+  private constructor(model: THREE.Group, mirror: { value: THREE.Texture }) {
     this.root.add(this.body);
     this.body.add(model);
     model.position.z = OFFSET_Z;
     model.updateMatrixWorld(true);
 
-    const glass = enhance(
-      new THREE.MeshPhysicalMaterial({
-        color: 0x0a0d0e,
-        roughness: 0.02,
-        metalness: 0,
-        transparent: true,
-        opacity: 0.42,
-        depthWrite: false,
-        specularIntensity: 1,
-        ior: 1.6,
-      }),
-      { key: 'car-glass' },
-    );
-    this.materials.add(glass);
-    const seen = new Map<THREE.Material, THREE.Material>();
+    const glass = lit({
+      key: 'car-glass',
+      mirror: 'cube',
+      rough: 0.03,
+      color: 0x0a0d0e,
+      uniforms: { tCube: mirror },
+      surface: 'float edge = pow(1.0 - abs(dot(G, V)), 4.0); f0 = vec3(0.055); alpha = 0.38 + 0.5 * edge; color *= alpha;',
+      options: GLASS,
+    });
+    const seen = new Map<THREE.Material, THREE.ShaderMaterial>();
     const rear: THREE.Mesh[] = [];
     model.traverse((o) => {
       if (!(o instanceof THREE.Mesh)) return;
-      o.castShadow = true;
-      o.receiveShadow = true;
-      const old = o.material as THREE.MeshStandardMaterial;
+      const old = o.material as THREE.MeshPhysicalMaterial;
       if (/^BodyRearPanels/.test(o.name) && /^Paint 1/.test(old.name)) rear.push(o);
       if (/^Glass/.test(old.name)) {
         o.material = glass;
-        o.castShadow = false;
         o.renderOrder = 5;
         return;
       }
-      let m = seen.get(old) as THREE.MeshStandardMaterial | undefined;
+      // The inside of the car would only repeat the shadow of its body.
+      o.castShadow = !/^(Interior|Engine|License|BodyHood(Interior|Under)|Body(Turn|Tail|Head)|BodyWindshield|BodyDoor.(Handle|WindowGasket))|Brake(Pad|Disc)/.test(o.name);
+      o.userData['cast'] = { layer: CAST.near } satisfies Cast;
+      let m = seen.get(old);
       if (!m) {
-        m = old;
+        const paint = /^Paint ([12])/.exec(old.name);
+        if (/^License/.test(old.name)) old.map = plate();
+        if (/^Dashboard/.test(old.name)) {
+          old.emissiveMap = this.dashboard.texture;
+          old.emissive.setHex(0xffffff);
+          old.emissiveIntensity = 1.6;
+        }
+        m = carPart(old, mirror, paint ? 1 : 0, /^(Interior|Floormat|Dashboard|Hardware)/.test(old.name) ? 1 : 0);
         seen.set(old, m);
-        if (m instanceof THREE.MeshPhysicalMaterial) {
-          m.transmission = 0;
-          m.thickness = 0;
-        }
-        const paint = /^Paint ([12])/.exec(m.name);
-        if (paint && m instanceof THREE.MeshPhysicalMaterial) {
-          m.clearcoat = 1;
-          m.clearcoatRoughness = 0.025;
-          m.roughness = 0.42;
-          this.paints[Number(paint[1]) - 1]!.push(m);
-        }
-        if (/^Brakelight/.test(m.name)) this.brakeLights.push(m);
-        if (/^Headlight/.test(m.name)) this.headLights.push(m);
-        if (/^Signallight/.test(m.name)) this.signals.push(m);
-        if (/^Dashboard/.test(m.name)) {
-          m.emissiveMap = this.dashboard.texture;
-          m.emissive.setHex(0xffffff);
-          m.emissiveIntensity = 1.6;
-        }
-        if (/^License/.test(m.name)) {
-          m.map = plate();
-          m.metalness = 0;
-        }
-        const indoors = /^(Interior|Floormat|Dashboard|Hardware)/.test(m.name);
-        enhance(m, { key: indoors ? 'car-inside' : 'car', indoors });
-        this.materials.add(m);
+        if (paint) this.paints[Number(paint[1]) - 1]!.push(m);
+        const lamp: Lamp = { color: old.emissive.clone(), glow: (m.uniforms['uGlow'] as { value: THREE.Vector3 }).value };
+        if (/^Brakelight/.test(old.name)) this.brakeLights.push(lamp);
+        if (/^Headlight/.test(old.name)) this.headLights.push(lamp);
+        if (/^Signallight/.test(old.name)) this.signals.push(lamp);
       }
+      o.material = m;
     });
+    const under = underMesh(1);
+    under.setMatrixAt(0, underAt(new THREE.Matrix4(), 1.9, 4.3, new THREE.Matrix4()));
+    this.root.add(under);
 
     if (!rear[0]) throw new Error('car model has no rear panel');
-    this.badge = new NameBadge(rear[0], new THREE.Vector3(0, 0.7, -2.045));
-    this.materials.add(this.badge.material);
+    this.badge = new NameBadge(rear[0], new THREE.Vector3(0, 0.7, -2.045), mirror);
     this.body.add(this.badge.mesh);
 
     for (const name of ['WheelFrontL', 'WheelFrontR', 'WheelRearL', 'WheelRearR']) {
@@ -162,24 +148,11 @@ export class PlayerCar {
   setPaint(p: Paint): void {
     this.paints.forEach((list, i) => {
       for (const m of list) {
-        m.color.setHex(i === 0 ? p.main : p.second);
-        m.map = null;
-        m.metalness = i === 0 ? p.metal : 0.3;
-        m.iridescence = 0;
-        m.needsUpdate = true;
+        (m.uniforms['uColor']!.value as THREE.Color).setHex(i === 0 ? p.main : p.second);
+        (m.uniforms['uMake']!.value as THREE.Vector3).set(0.42, i === 0 ? p.metal : 0.3, 1);
       }
     });
     this.badge.setPaint(new THREE.Color(p.main));
-  }
-
-  /** Light that the car mirrors: the city as seen from where it is. */
-  setReflection(t: THREE.Texture | null): void {
-    for (const m of this.materials) {
-      if (m.envMap === t) continue;
-      const fresh = (m.envMap === null) !== (t === null);
-      m.envMap = t;
-      if (fresh) m.needsUpdate = true;
-    }
   }
 
   sync(p: CarPhysics, night: number, indicator: number, time: number): void {
@@ -199,27 +172,87 @@ export class PlayerCar {
       this.steering.quaternion.copy(this.steeringRest).multiply(turn.setFromAxisAngle(COLUMN, -p.steer * 5.5));
     }
     const braking = p.gear < 0 ? p.throttle < 0.05 && p.brake > 0.05 : p.brake > 0.05;
-    for (const m of this.brakeLights) m.emissiveIntensity = braking ? 16 : 0.5 + 1.1 * night;
-    for (const m of this.headLights) m.emissiveIntensity = 2.5 + 14 * night;
+    shine(this.brakeLights, braking ? 16 : 0.5 + 1.1 * night);
+    shine(this.headLights, 2.5 + 14 * night);
     const blink = indicator !== 0 && time % 0.8 < 0.42;
-    for (const m of this.signals) m.emissiveIntensity = blink ? 12 : 0.02;
+    shine(this.signals, blink ? 12 : 0.02);
     this.root.updateMatrixWorld();
     this.now.copy(this.root.matrixWorld);
   }
 }
+
+interface Lamp {
+  color: THREE.Color;
+  glow: THREE.Vector3;
+}
+function shine(lamps: readonly Lamp[], k: number): void {
+  for (const { color, glow } of lamps) glow.set(color.r, color.g, color.b).multiplyScalar(k);
+}
+
+const dot = (r: number, g: number, b: number): THREE.DataTexture => {
+  const t = new THREE.DataTexture(new Uint8Array([r, g, b, 255]), 1, 1);
+  t.needsUpdate = true;
+  return t;
+};
+const WHITE = dot(255, 255, 255);
+const LEVEL = dot(128, 128, 255);
+
+/** The same small shader for every solid part of the car, with the maps that come with the model. */
+function carPart(old: THREE.MeshPhysicalMaterial, mirror: { value: THREE.Texture }, coat: number, indoors: number): THREE.ShaderMaterial {
+  const turned = old.normalMap ?? old.map;
+  turned?.updateMatrix();
+  // The model brings painted-on light for some parts; the real light here does that better.
+  const e = old.emissive.clone().multiplyScalar(/^(Dashboard|Signal|Brakelight|Headlight)/.test(old.name) ? old.emissiveIntensity : 0);
+  const grain = (turned?.matrix ?? new THREE.Matrix3()).clone();
+  if (coat) grain.premultiply(new THREE.Matrix3().makeScale(2.6, 2.6)); // finer metal flakes
+  return lit({
+    key: 'car',
+    mirror: 'cube',
+    coat: true,
+    color: coat ? 0xffffff : old.color,
+    rough: old.roughness,
+    metal: old.metalness,
+    uniforms: {
+      tCube: mirror,
+      tC: { value: old.map ?? WHITE },
+      tN: { value: old.normalMap ?? LEVEL },
+      tR: { value: old.roughnessMap ?? WHITE },
+      tO: { value: old.aoMap ?? WHITE },
+      tG: { value: old.emissiveMap ?? WHITE },
+      uUv: { value: grain },
+      uGlow: { value: new THREE.Vector3(e.r, e.g, e.b) },
+      uPart: { value: new THREE.Vector3(coat, indoors, old.normalScale.x * (coat ? 0.6 : 1)) },
+    },
+    vertexPars: 'attribute vec2 uv1; attribute vec4 tangent; uniform mat3 uUv; varying vec2 vAt, vMap, vAo; varying vec4 vTan;',
+    vertexMain: 'vMap = uv; vAt = (uUv * vec3(uv, 1.0)).xy; vAo = uv1; vTan = vec4(mat3(toWorld) * tangent.xyz, tangent.w);',
+    fragmentPars: 'varying vec2 vAt, vMap, vAo; varying vec4 vTan; uniform sampler2D tC, tN, tR, tO, tG; uniform vec3 uGlow, uPart;',
+    surface: /* glsl */ `
+      color *= texture2D(tC, vAt).rgb;
+      vec4 mr = texture2D(tR, vMap); rough *= mr.g; metal *= mr.b;
+      vec3 n = texture2D(tN, vAt).xyz * 2.0 - 1.0;
+      N = normalize(vTan.xyz * n.x * uPart.z + cross(vWN, vTan.xyz) * vTan.w * n.y * uPart.z + G * max(n.z, 0.05));
+      occ = texture2D(tO, vAo).r;
+      glow = texture2D(tG, vMap).rgb * uGlow;
+      coat = uPart.x; indoors = uPart.y;
+      // Less light finds its way into the cabin and down to the sills.
+      occ *= mix(mix(0.62, 1.0, smoothstep(0.1, 0.55, vWPos.y)), 0.26 + 0.5 * uNight, indoors);
+      color *= 1.0 - 0.45 * indoors; sunK = 1.0 - 0.6 * indoors;`,
+  });
+}
+
 /** Plain number plate. */
 function plate(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 512;
-  c.height = 300;
+  c.width = 1024;
+  c.height = 256;
   const g = c.getContext('2d')!;
   g.fillStyle = '#e9e9e4';
-  g.fillRect(0, 0, 512, 300);
+  g.fillRect(0, 0, 1024, 256);
   g.fillStyle = '#15171a';
-  g.font = '700 150px "DIN Alternate", "Helvetica Neue", sans-serif';
+  g.font = '700 190px "DIN Alternate", "Helvetica Neue", sans-serif';
   g.textAlign = 'center';
   g.textBaseline = 'middle';
-  g.fillText('CD 2407', 256, 158, 440);
+  g.fillText('CD 2407', 512, 136, 900);
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   t.flipY = false;

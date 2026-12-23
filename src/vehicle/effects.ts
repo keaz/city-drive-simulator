@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { shared } from '../core/materials.ts';
+import { FIELD, shared, SKY } from '../core/light.ts';
+import { OVERLAY, plain } from '../core/lit.ts';
 import { clamp } from '../core/rng.ts';
 import type { CarPhysics } from './physics.ts';
 
@@ -32,17 +33,13 @@ export class TyreEffects {
     g.setIndex(idx);
     const marks = new THREE.Mesh(
       g,
-      new THREE.ShaderMaterial({
-        transparent: true,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-        polygonOffset: true,
-        polygonOffsetFactor: -2,
-        polygonOffsetUnits: -2,
-        vertexShader: 'attribute float aA; varying float vA; varying float vS; void main(){ vA = aA; int k = gl_VertexID % 4; vS = k == 0 || k == 3 ? 1.0 : -1.0; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      plain(
+        'marks',
+        'attribute float aA; varying float vA; varying float vS; void main(){ vA = aA; int k = gl_VertexID % 4; vS = k == 0 || k == 3 ? 1.0 : -1.0; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
         // Soft edges, with the ribs of the tread between them.
-        fragmentShader: 'varying float vA; varying float vS; void main(){ gl_FragColor = vec4(vec3(0.006), vA * smoothstep(1.0, 0.7, abs(vS)) * (0.82 + 0.18 * cos(vS * 15.7))); }',
-      }),
+        'varying float vA; varying float vS; void main(){ gl_FragColor = vec4(vec3(0.006), vA * smoothstep(1.0, 0.7, abs(vS)) * (0.82 + 0.18 * cos(vS * 15.7))); }',
+        { ...OVERLAY, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 },
+      ),
     );
     marks.frustumCulled = false;
     marks.renderOrder = 1;
@@ -51,17 +48,20 @@ export class TyreEffects {
     s.setAttribute('aD', new THREE.BufferAttribute(this.puff.data, 2).setUsage(THREE.DynamicDrawUsage));
     const smoke = new THREE.Points(
       s,
-      new THREE.ShaderMaterial({
-        transparent: true,
-        depthWrite: false,
-        uniforms: { uNight: shared.uNight, uSize: { value: 700 } },
-        vertexShader: 'attribute vec2 aD; varying vec2 vD; varying float vR; uniform float uSize; void main(){ vD = aD; vR = fract(position.x * 7.3) * 6.28; vec4 p = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * p; gl_PointSize = aD.y > 0.001 ? min(aD.x * uSize / -p.z, 420.0) : 0.0; }',
-        fragmentShader: `varying vec2 vD; varying float vR; uniform float uNight;
+      plain(
+        'smoke',
+        // Lit once per puff, by the light of the place it hangs in.
+        `attribute vec2 aD; varying vec2 vD; varying float vR; varying vec3 vL; uniform float uSize; ${SKY}${FIELD}
+          void main(){ vD = aD; vR = fract(position.x * 7.3) * 6.28; Ambient a = ambientAt(position + vec3(0.0, 0.6, 0.0));
+            vL = 0.62 * (ambientOn(a, vec3(0.0, 1.0, 0.0)) + uSunCol * 0.2 * smoothstep(-0.6, 0.6, position.y - sunHeight(position.xz)));
+            vec4 p = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * p; gl_PointSize = aD.y > 0.001 ? min(aD.x * uSize / -p.z, 420.0) : 0.0; }`,
+        `varying vec2 vD; varying float vR; varying vec3 vL; uniform float uNight;
           float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
           float n(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h(i), h(i + vec2(1,0)), f.x), mix(h(i + vec2(0,1)), h(i + vec2(1,1)), f.x), f.y); }
           void main(){ vec2 q = gl_PointCoord - 0.5; float d = length(q) * 2.0; float k = n(q * 5.0 + vR * 3.0) * 0.6 + n(q * 11.0 + vR) * 0.4;
-            gl_FragColor = vec4(mix(vec3(0.62, 0.63, 0.65), vec3(0.09, 0.075, 0.06), uNight), smoothstep(1.0, 0.1, d) * (0.35 + 0.65 * k) * vD.y); }`,
-      }),
+            gl_FragColor = vec4(vL + vec3(0.075, 0.06, 0.05) * uNight, smoothstep(1.0, 0.1, d) * (0.35 + 0.65 * k) * vD.y); }`,
+        { ...OVERLAY, uniforms: { ...shared, uSize: { value: 700 } } },
+      ),
     );
     smoke.frustumCulled = false;
     smoke.renderOrder = 6;
@@ -102,12 +102,12 @@ export class TyreEffects {
         this.marks.getAttribute('aA').needsUpdate = true;
       }
       this.last[i] = now;
-      this.due += dt * clamp((w.slip - 1.3) * 26, 0, 26);
+      this.due += dt * clamp((w.slip - 1.3) * 36, 0, 36);
       if (i > 1 && this.due > 1) {
         this.due = 0;
         const q = this.puffs[this.at]!;
         this.puff.pos.set([x, 0.18 + w.ground, z], this.at * 3);
-        Object.assign(q, { vx: p.vx * 0.22 + (Math.random() - 0.5), vy: 0.5 + Math.random() * 0.5, vz: p.vz * 0.22 + (Math.random() - 0.5), age: 0, life: 0.9 + Math.random() * 0.9, a: 0.34 * Math.min(1, a * 2.2) });
+        Object.assign(q, { vx: p.vx * 0.22 + (Math.random() - 0.5), vy: 0.5 + Math.random() * 0.5, vz: p.vz * 0.22 + (Math.random() - 0.5), age: 0, life: 0.9 + Math.random() * 0.9, a: 0.5 * Math.min(1, a * 2.2) });
         this.at = (this.at + 1) % PUFFS;
       }
     });

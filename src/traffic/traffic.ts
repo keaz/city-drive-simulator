@@ -1,12 +1,13 @@
 import * as THREE from 'three';
 import { clamp, Rng } from '../core/rng.ts';
-import { shared } from '../core/materials.ts';
+import { shared } from '../core/light.ts';
+import { GLOW, plain } from '../core/lit.ts';
 import { boxPoints, overlap } from '../world/colliders.ts';
 import type { ParkedSpot } from '../world/furniture.ts';
 import { at, signal, type Piece } from '../world/lanes.ts';
 import { STOP_LINE, type CityLayout } from '../world/layout.ts';
 import type { CarPhysics } from '../vehicle/physics.ts';
-import { CarFleet, MODELS, wheelMesh, wheelSpots, type ModelSpec } from './carModels.ts';
+import { CarFleet, MODELS, underAt, underMesh, Wheels, wheelSpots, type ModelSpec } from './carModels.ts';
 
 // Traffic that keeps its distance, obeys the signals, gives way when turning across the road,
 // and reacts to the player: it brakes behind you, waits, sounds its horn and gets shoved in a crash.
@@ -32,7 +33,7 @@ interface Lane {
 }
 interface Car {
   spec: ModelSpec;
-  slot: number; // place in its fleet
+  id: number;
   color: THREE.Color;
   lane: Lane;
   s: number;
@@ -62,6 +63,30 @@ interface Car {
 const MAX = 90;
 const RANGE = 330;
 const PARKED_RANGE = 190;
+/** Cars nearer than this are drawn in full detail, m. */
+const CLOSE = 42;
+
+interface Parked {
+  spec: ModelSpec;
+  color: THREE.Color;
+  id: number;
+  x: number;
+  z: number;
+  yaw: number;
+  vx: number;
+  vz: number;
+  w: number;
+  /** Where its body, its wheels and the dark patch under it are drawn. */
+  at: THREE.Matrix4;
+  wheels: THREE.Matrix4[];
+  under: THREE.Matrix4;
+}
+/** Works out again where a parked car is drawn. */
+function settle(c: Parked): void {
+  c.at.makeRotationY(c.yaw).setPosition(c.x, 0, c.z);
+  underAt(c.at, c.spec.width, c.spec.length, c.under);
+  wheelSpots(c.spec).forEach((w, i) => c.wheels[i]!.copy(wheelAt(c.at, c.spec, w, 0, 0)));
+}
 
 export interface TrafficEvents {
   crash: (speed: number) => void;
@@ -73,53 +98,44 @@ export class Traffic {
   private readonly lanes: Lane[] = [];
   private readonly cars: Car[] = [];
   private readonly fleets = new Map<ModelSpec, CarFleet>();
-  private readonly wheels: THREE.InstancedMesh;
-  private readonly parkedWheels: THREE.InstancedMesh;
+  private readonly wheels: Wheels;
   private readonly glow: THREE.InstancedMesh;
-  private readonly parked: { spec: ModelSpec; fleet: CarFleet; color: THREE.Color; x: number; z: number; yaw: number; vx: number; vz: number; w: number }[] = [];
+  private readonly under: THREE.InstancedMesh;
+  private readonly parked: Parked[] = [];
   private readonly rng = new Rng(12);
-  private readonly drawnAt = new THREE.Vector2(1e6, 0);
+  private born = 0;
   target = 64;
 
   constructor(pieces: readonly Piece[], layout: CityLayout, parking: readonly ParkedSpot[]) {
     void layout;
     this.buildLanes(pieces);
-    // Parked cars first: they fill the first slots of each fleet.
     const kinds = MODELS.filter((m) => m.kind < 2 && m.name !== 'taxi');
-    const plan = parking.map((p) => ({ p, spec: this.pickModel(kinds) }));
-    for (const spec of MODELS) {
-      const still = plan.filter((q) => q.spec === spec);
-      if (still.length === 0) continue;
-      const fleet = new CarFleet(spec, still.length, true);
-      for (const { p } of still)
-        this.parked.push({ spec, fleet, color: new THREE.Color(this.rng.pick(spec.colors)), x: p.x, z: p.z, yaw: p.yaw, vx: 0, vz: 0, w: 0 });
-      fleet.body.setColorAt(0, new THREE.Color());
-      this.group.add(fleet.group);
+    for (const p of parking) {
+      const spec = this.pickModel(kinds);
+      const m = (): THREE.Matrix4 => new THREE.Matrix4();
+      const c: Parked = { spec, color: new THREE.Color(this.rng.pick(spec.colors)), id: this.born++, x: p.x, z: p.z, yaw: p.yaw, vx: 0, vz: 0, w: 0, at: m(), wheels: [m(), m(), m(), m()], under: m() };
+      settle(c);
+      this.parked.push(c);
     }
-    this.parkedWheels = wheelMesh(this.parked.length * 4, true);
-    this.group.add(this.parkedWheels);
     for (const spec of MODELS) {
-      const fleet = new CarFleet(spec, MAX, true);
-      fleet.body.count = 0;
+      const fleet = new CarFleet(spec, MAX + this.parked.filter((c) => c.spec === spec).length);
       this.fleets.set(spec, fleet);
       this.group.add(fleet.group);
-      for (let i = 0; i < MAX; i++) fleet.body.setColorAt(i, new THREE.Color(1, 1, 1));
     }
-    this.wheels = wheelMesh(MAX * 4, true);
-    this.group.add(this.wheels);
+    this.wheels = new Wheels((MAX + this.parked.length) * 4);
+    this.under = underMesh(MAX + this.parked.length);
+    this.group.add(this.wheels.group, this.under);
 
     // Headlights on the road ahead of each car at night.
     this.glow = new THREE.InstancedMesh(
       new THREE.PlaneGeometry(7, 15).rotateX(-Math.PI / 2).translate(0, 0, 9.2),
-      new THREE.ShaderMaterial({
-        transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-        uniforms: { uNight: shared.uNight },
-        vertexShader: 'varying vec2 vP; void main(){ vP = vec2(position.x, position.z - 1.7); gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
-        fragmentShader: `varying vec2 vP; uniform float uNight; void main(){ float d = vP.y / 15.0; float w = 0.5 + d * 2.4;
-          float k = exp(-pow(vP.x / w, 2.0)) * smoothstep(0.0, 0.16, d) * pow(1.0 - clamp(d, 0.0, 1.0), 1.6); gl_FragColor = vec4(vec3(1.0, 0.9, 0.72) * k * 0.17 * uNight, 1.0); }`,
-      }),
+      plain(
+        'beam',
+        'varying vec2 vP; void main(){ vP = vec2(position.x, position.z - 1.7); gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
+        `varying vec2 vP; uniform float uNight; void main(){ float d = vP.y / 15.0; float w = 0.5 + d * 2.4;
+          float k = exp(-pow(vP.x / w, 2.0)) * smoothstep(0.0, 0.16, d) * pow(1.0 - clamp(d, 0.0, 1.0), 1.6); gl_FragColor = vec4(vec3(1.0, 0.9, 0.72) * k * 0.17 * uNight, 0.0); }`,
+        GLOW,
+      ),
       MAX,
     );
     this.glow.frustumCulled = false;
@@ -186,19 +202,14 @@ export class Traffic {
       const spec = this.pickModel(MODELS);
       if (spec.kind === 2 && (l.piece.road.kind !== 'avenue' || l.index !== 0)) continue;
       if (l.cars.some((c) => Math.abs(c.s - s) < 9 + (c.spec.length + spec.length) / 2)) continue;
-      const used = new Set(this.cars.filter((c) => c.spec === spec).map((c) => c.slot));
-      let slot = 0;
-      while (used.has(slot)) slot++;
       const turn = this.choose(l);
       const car: Car = {
-        spec, slot, lane: l, s, turn,
+        spec, id: this.born++ % 4096, lane: l, s, turn,
         color: new THREE.Color(this.rng.pick(spec.colors)),
         v: l.limit * 0.6, accel: 0, crossing: false, t: 0,
         eager: this.rng.range(0.86, 1.12), spin: 0, x: p.x, z: p.z, yaw: Math.atan2(l.piece.fx, l.piece.fz), bend: 0,
         ox: 0, oz: 0, oyaw: 0, pvx: 0, pvz: 0, pw: 0, stunned: 0, waiting: 0, braking: false,
       };
-      this.fleets.get(spec)!.body.setColorAt(slot, car.color);
-      this.fleets.get(spec)!.body.instanceColor!.needsUpdate = true;
       this.cars.push(car);
       l.cars.push(car);
       l.cars.sort((a, b) => b.s - a.s);
@@ -343,7 +354,7 @@ export class Traffic {
       this.pose(c, dt);
     }
     this.hit(player, dt, events);
-    this.draw(time);
+    this.draw(time, player, view);
   }
 
   private pose(c: Car, dt: number): void {
@@ -418,7 +429,6 @@ export class Traffic {
           c.v *= 0.3;
         }
       });
-    let moved = false;
     for (const c of this.parked) {
       push(c, c.spec, [c.vx, c.vz], (dx, dz, vx, vz, w) => {
         c.x += dx;
@@ -436,64 +446,46 @@ export class Traffic {
         c.vx *= k;
         c.vz *= k;
         c.w = k === 0 && Math.abs(c.w) < 0.02 ? 0 : c.w * Math.exp(-dt * (v < 1 ? 8 : 2.5));
-        moved = true;
+        settle(c);
       }
     }
-    if (moved || Math.hypot(p.x - this.drawnAt.x, p.z - this.drawnAt.y) > 12) this.drawParked(p);
   }
 
-  /** Fills the fleets with the parked cars near the player; the rest are too far off to see. */
-  private drawParked(p: CarPhysics): void {
-    this.drawnAt.set(p.x, p.z);
-    const used = new Map<CarFleet, number>();
-    let n = 0;
-    for (const c of this.parked) {
-      if (!used.has(c.fleet)) used.set(c.fleet, 0);
-      if (Math.hypot(c.x - p.x, c.z - p.z) > PARKED_RANGE) continue;
-      const slot = used.get(c.fleet)!;
-      used.set(c.fleet, slot + 1);
-      car.makeRotationY(c.yaw).setPosition(c.x, 0, c.z);
-      c.fleet.body.setMatrixAt(slot, car);
-      c.fleet.body.setColorAt(slot, c.color);
-      for (const w of wheelSpots(c.spec)) this.parkedWheels.setMatrixAt(n++, wheelAt(car, c.spec, w, 0, 0));
-    }
-    for (const [f, k] of used) {
-      f.body.count = k;
-      f.body.visible = k > 0;
-      f.body.instanceMatrix.needsUpdate = true;
-      f.body.instanceColor!.needsUpdate = true;
-    }
-    this.parkedWheels.count = n;
-    this.parkedWheels.instanceMatrix.needsUpdate = true;
-  }
-
-  private draw(time: number): void {
-    const top = new Map<ModelSpec, number>();
-    let n = 0;
+  /** Puts every car that can be seen into the pictures. */
+  private draw(time: number, eye: { x: number; z: number }, view: THREE.Vector3): void {
+    for (const f of this.fleets.values()) f.begin();
+    this.wheels.begin();
     let lit = 0;
+    let k = 0;
     const night = shared.uNight.value > 0.02;
-    const hidden = tmp.makeScale(0, 0, 0);
-    for (const f of this.fleets.values()) for (let i = 0; i < f.body.count; i++) f.body.setMatrixAt(i, hidden);
+    const away = (c: { x: number; z: number }): number => {
+      const [dx, dz] = [c.x - eye.x, c.z - eye.z];
+      const d = Math.hypot(dx, dz);
+      return d > CLOSE + 10 && dx * view.x + dz * view.z < -10 ? Infinity : d; // behind the camera
+    };
+    for (const c of this.parked) {
+      const d = away(c);
+      if (d > PARKED_RANGE) continue;
+      this.fleets.get(c.spec)!.put(c.at, d < CLOSE, c.color, 0, 0, 0, c.id);
+      for (const w of c.wheels) this.wheels.place(w, d < CLOSE);
+      this.under.setMatrixAt(k++, c.under);
+    }
     for (const c of this.cars) {
-      const f = this.fleets.get(c.spec)!;
+      const d = away(c);
+      if (d === Infinity) continue;
       car.makeRotationFromEuler(tilt.set(clamp(-c.accel * 0.0035, -0.012, 0.022), c.yaw, clamp(c.bend * c.v * 0.006, -0.03, 0.03), 'YXZ')).setPosition(c.x, 0, c.z);
-      f.body.setMatrixAt(c.slot, car);
       const turning = c.turn && c.turn.kind !== 'ahead' && (c.crossing || c.lane.len - c.s < 45);
-      const blink = turning && (time + c.slot * 0.31) % 0.86 < 0.45 ? (c.turn!.kind === 'left' ? 1 : -1) : 0;
-      f.lamps.setXYZ(c.slot, c.braking ? 1 : 0, blink, 1);
-      top.set(c.spec, Math.max(top.get(c.spec) ?? 0, c.slot + 1));
+      const blink = turning && (time + c.id * 0.31) % 0.86 < 0.45 ? (c.turn!.kind === 'left' ? 1 : -1) : 0;
+      this.fleets.get(c.spec)!.put(car, d < CLOSE, c.color, c.braking ? 1 : 0, blink, 1, c.id);
       car.makeRotationY(c.yaw).setPosition(c.x, 0, c.z);
-      for (const w of wheelSpots(c.spec)) this.wheels.setMatrixAt(n++, wheelAt(car, c.spec, w, c.spin, w.front ? c.bend * 0.75 : 0));
+      this.under.setMatrixAt(k++, underAt(car, c.spec.width, c.spec.length, tmp));
+      for (const w of wheelSpots(c.spec)) this.wheels.place(wheelAt(car, c.spec, w, c.spin, w.front ? c.bend * 0.75 : 0), d < CLOSE);
       if (night) this.glow.setMatrixAt(lit++, tmp.makeTranslation(0, 0.03, c.spec.length / 2 - 0.4).premultiply(car));
     }
-    for (const [spec, f] of this.fleets) {
-      f.body.count = top.get(spec) ?? 0;
-      f.body.visible = f.body.count > 0;
-      f.body.instanceMatrix.needsUpdate = true;
-      f.lamps.needsUpdate = true;
-    }
-    this.wheels.count = n;
-    this.wheels.instanceMatrix.needsUpdate = true;
+    for (const f of this.fleets.values()) f.end();
+    this.wheels.end();
+    this.under.count = k;
+    this.under.instanceMatrix.needsUpdate = true;
     this.glow.count = lit;
     this.glow.visible = lit > 0;
     this.glow.instanceMatrix.needsUpdate = true;

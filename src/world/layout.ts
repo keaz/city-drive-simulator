@@ -141,13 +141,6 @@ export function buildLayout(seed = 7): CityLayout {
   };
 }
 
-/** Is this point on a road surface (not on a pavement)? */
-export function onRoad(c: CityLayout, x: number, z: number): boolean {
-  for (const r of c.xRoads) if (Math.abs(x - r.pos) < r.half) return true;
-  for (const r of c.zRoads) if (Math.abs(z - r.pos) < r.half) return true;
-  return false;
-}
-
 /** Ground height: 0 on the road, kerb height on pavements and medians, with a short ramp. */
 export function groundHeight(c: CityLayout, x: number, z: number): number {
   const RAMP = 0.12;

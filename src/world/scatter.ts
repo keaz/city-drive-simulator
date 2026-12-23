@@ -1,7 +1,5 @@
 import * as THREE from 'three';
-
-/** Layer for things too small to notice in the car's reflections. */
-export const SMALL = 1;
+import { SMALL } from '../core/layers.ts';
 
 export interface Placement {
   x: number;
@@ -12,15 +10,19 @@ export interface Placement {
   color?: THREE.Color;
 }
 
-/** Copies one model to many places, grouped by area so parts out of view are skipped. */
+/**
+ * Copies one model to many places, grouped by area so parts out of view are skipped.
+ * `small` things cast near shadows only; `reach` is how far away they are still drawn, m.
+ */
 export function scatter(
   geometry: THREE.BufferGeometry,
   material: THREE.Material,
   places: readonly Placement[],
-  options: { cast?: boolean; receive?: boolean; small?: boolean } = {},
+  options: { cast?: boolean; small?: boolean; cell?: number; reach?: number } = {},
 ): THREE.Group {
   const group = new THREE.Group();
-  const cell = options.small ? 420 : 190;
+  const cell = options.cell ?? (options.small ? 110 : 190);
+  const reach = options.reach ?? (options.small ? 160 : 0);
   const cells = new Map<string, Placement[]>();
   for (const p of places) {
     const k = `${String(Math.floor(p.x / cell))},${String(Math.floor(p.z / cell))}`;
@@ -30,19 +32,38 @@ export function scatter(
   }
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
+  const at = new THREE.Vector3();
+  const size = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
   for (const list of cells.values()) {
     const mesh = new THREE.InstancedMesh(geometry, material, list.length);
     list.forEach((p, i) => {
       const s = p.scale ?? 1;
-      mesh.setMatrixAt(i, m.compose(new THREE.Vector3(p.x, p.y, p.z), q.setFromAxisAngle(up, p.yaw), new THREE.Vector3(s, s, s)));
+      mesh.setMatrixAt(i, m.compose(at.set(p.x, p.y, p.z), q.setFromAxisAngle(up, p.yaw), size.set(s, s, s)));
       if (p.color) mesh.setColorAt(i, p.color);
     });
     mesh.castShadow = options.cast ?? true;
-    mesh.receiveShadow = options.receive ?? true;
     if (options.small) mesh.layers.set(SMALL);
     mesh.computeBoundingSphere();
+    if (reach) mesh.userData['reach'] = reach;
     group.add(mesh);
   }
   return group;
+}
+
+/** Shows only what is within its reach. */
+export class Reach {
+  private readonly list: THREE.InstancedMesh[] = [];
+
+  constructor(root: THREE.Object3D) {
+    root.traverse((o) => {
+      if (o instanceof THREE.InstancedMesh && o.userData['reach']) this.list.push(o);
+    });
+  }
+  update(x: number, z: number): void {
+    for (const m of this.list) {
+      const { center, radius } = m.boundingSphere!;
+      m.visible = Math.hypot(center.x - x, center.z - z) < radius + (m.userData['reach'] as number);
+    }
+  }
 }

@@ -1,9 +1,14 @@
 import * as THREE from 'three';
-import { Environment } from './core/environment.ts';
-import { shared } from './core/materials.ts';
+import { Bake } from './core/bake.ts';
+import { RAYS, SMALL } from './core/layers.ts';
+import { shared } from './core/light.ts';
+import { OVERLAY, plain } from './core/lit.ts';
+import { pictureProgress, picturesLoaded } from './core/pictures.ts';
 import { Post } from './core/post.ts';
 import { Reflections } from './core/reflections.ts';
 import { clamp } from './core/rng.ts';
+import { SunShadows } from './core/shadows.ts';
+import { Sky } from './core/sky.ts';
 import { Traffic } from './traffic/traffic.ts';
 import { Sound } from './ui/audio.ts';
 import { el, Hud } from './ui/hud.ts';
@@ -17,46 +22,85 @@ import { buildCity, type City } from './world/city.ts';
 import { boxPoints, overlap, overlapPost } from './world/colliders.ts';
 import { at, type Piece } from './world/lanes.ts';
 import { groundHeight } from './world/layout.ts';
-import { SMALL } from './world/scatter.ts';
 
-const LEVELS: Record<Quality, { pixels: number; shadow: number; samples: number; ao: boolean; blur: boolean; live: number; far: number }> = {
-  high: { pixels: 1.5, shadow: 4096, samples: 4, ao: true, blur: true, live: 192, far: 340 },
-  medium: { pixels: 1.1, shadow: 2048, samples: 4, ao: true, blur: true, live: 0, far: 240 },
-  low: { pixels: 0.8, shadow: 1024, samples: 2, ao: false, blur: false, live: 0, far: 160 },
+interface Level {
+  /** Most screen pixels per CSS pixel, and edge samples per pixel. */
+  pixels: number;
+  samples: number;
+  /** Size of each of the four shadow pictures. */
+  shadow: number;
+  ao: boolean;
+  blur: boolean;
+  steady: boolean;
+  /** 1 for all shadow samples or 0 for a few, and steps of mirrored rays. */
+  soft: readonly [number, number];
+  /** Frames between two updates of what the car mirrors. */
+  pace: number;
+}
+const LEVELS: Record<Quality, Level> = {
+  high: { pixels: 1.5, samples: 4, shadow: 2048, ao: true, blur: true, steady: true, soft: [1, 20], pace: 1 },
+  medium: { pixels: 1.1, samples: 4, shadow: 1536, ao: true, blur: true, steady: true, soft: [1, 16], pace: 2 },
+  low: { pixels: 0.8, samples: 2, shadow: 1024, ao: false, blur: false, steady: false, soft: [0, 0], pace: 3 },
 };
 const TRAFFIC = [26, 58, 88];
 
 const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
 const ui = document.querySelector<HTMLElement>('#ui')!;
 
+/** Lets the browser draw and answer clicks before the next piece of work. */
+const pause = (): Promise<void> =>
+  new Promise((r) => {
+    const c = new MessageChannel();
+    c.port1.onmessage = () => r();
+    c.port2.postMessage(0);
+  });
+
 async function start(): Promise<void> {
   const settings = loadSettings();
+  document.body.classList.toggle('night', settings.night);
   const menu = new Menu(ui, settings);
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', stencil: false });
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFShadowMap;
-  renderer.shadowMap.autoUpdate = false;
+  await new Promise((r) => {
+    requestAnimationFrame(() => setTimeout(r));
+    setTimeout(r, 80);
+  });
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, depth: false, stencil: false, alpha: false, powerPreference: 'high-performance' });
+  // Asking for errors makes the browser wait for every shader, so only do it while developing.
+  renderer.debug.checkShaderErrors = import.meta.env.DEV;
+  renderer.setClearColor(0x000000, 0);
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(50, 1, 0.2, 4000);
   camera.layers.enable(SMALL);
-  const manager = new THREE.LoadingManager();
-  manager.onProgress = (_, done, total) => menu.progress(done / Math.max(total, 14));
-  const loaded = new Promise<void>((r) => (manager.onLoad = r));
 
+  // Pictures and the car load while the city is built.
+  let parts = 0;
+  const step = <T,>(v: T): T => {
+    parts++;
+    return v;
+  };
+  // On the first visit most of the time goes into translating shaders for the graphics card.
+  const translated = (): number => {
+    const list = (renderer.info.programs ?? []) as unknown as { isReady(): boolean }[];
+    return list.length ? list.filter((p) => p.isReady()).length / list.length : 0;
+  };
+  const show = setInterval(() => menu.progress(Math.min(0.99, 0.15 * pictureProgress() + 0.08 * parts + 0.6 * translated())), 80);
   let level = LEVELS[settings.quality];
-  const [env, player, city] = await Promise.all([
-    Environment.load(renderer, scene, level.shadow),
-    PlayerCar.load(manager),
-    Promise.resolve().then(() => buildCity(manager, Math.min(16, renderer.capabilities.getMaxAnisotropy()))),
+  const sky = new Sky();
+  const live = new Reflections(renderer, scene, 256);
+  const [player, city] = await Promise.all([
+    PlayerCar.load(live.uniform).then(step),
+    buildCity(Math.min(16, renderer.capabilities.getMaxAnisotropy()), pause).then(step),
   ]);
-  await loaded;
-  scene.add(city.group, player.root);
+  scene.add(sky.dome, city.group, player.root);
   player.setPaint(PAINTS[settings.paint] ?? PAINTS[0]!);
-
+  await pause();
   const traffic = new Traffic(city.street.pieces, city.layout, city.street.parking);
   scene.add(traffic.group);
   const beacons = buildBeacons(city);
   scene.add(beacons);
+  const shadows = new SunShadows(renderer);
+  const post = new Post(renderer, { samples: level.samples, ao: level.ao, motionBlur: level.blur, steady: level.steady });
+  await pause();
+  const bake = new Bake(renderer, city.plan, city.area, 256);
 
   const car = new CarPhysics();
   car.ground = (x, z) => groundHeight(city.layout, x, z);
@@ -67,18 +111,18 @@ async function start(): Promise<void> {
   view.blocked = (x, z) => city.colliders.solid(x, z);
   const hud = new Hud(ui, city.layout);
   const sound = new Sound();
-  const post = new Post(renderer, { samples: level.samples, ao: level.ao, motionBlur: level.blur });
-  const live = new Reflections(renderer, scene, 192);
   const middle = new THREE.Vector3();
   const facing = new THREE.Vector3();
 
+  /** Set when the view or the light changes all at once: everything that is drawn bit by bit is then drawn whole. */
+  let fresh = true;
   const place = (p: Piece, s: number, lane = p.road.lanes.length - 1): void => {
     const q = at(p, s, p.road.lanes[lane]!);
     car.reset(q.x, q.z, Math.atan2(p.fx, p.fz));
     traffic.clearNear(q.x, q.z, 14);
     view.snap(car);
     tyres.lift();
-    post.cut = true;
+    post.cut = fresh = true;
   };
   /** Puts the car back in the nearest lane, facing the way that lane goes. */
   const recover = (): void => {
@@ -98,16 +142,15 @@ async function start(): Promise<void> {
     }
     if (where) place(...(where as [Piece, number, number]));
   };
-  const home = city.street.pieces.find((p) => p.dir === 0 && p.road.index === 4 && p.from.j === 2)!;
-  place(home, home.len * 0.45);
+  // An avenue with sun on it and a long way ahead.
+  const home = city.street.pieces.find((p) => p.dir === 0 && p.road.index === 0 && p.from.j === 0)!;
+  place(home, home.len * 0.55);
 
   const relight = (): void => {
-    env.setNight(settings.night ? 1 : 0);
-    env.capture(new THREE.Vector3(car.x, 3.2, car.z), [player.root, traffic.group, tyres.group]);
-    player.setReflection(level.live ? live.texture : null);
+    sky.setNight(renderer, settings.night);
+    bake.light();
     fresh = true;
   };
-  let fresh = true;
   let scale = 1;
   const resize = (): void => {
     const w = Math.max(1, innerWidth);
@@ -122,15 +165,14 @@ async function start(): Promise<void> {
   };
   const applyLevel = (): void => {
     level = LEVELS[settings.quality];
-    post.options = { samples: level.samples, ao: level.ao, motionBlur: level.blur };
-    const s = env.sun.shadow;
-    s.mapSize.set(level.shadow, level.shadow);
-    s.camera.far = level.far;
-    s.map?.dispose();
-    (s as { map: unknown }).map = null;
+    post.options = { samples: level.samples, ao: level.ao, motionBlur: level.blur, steady: level.steady };
+    shared.uSoft.value.set(...level.soft, 1 / level.shadow);
+    if (level.soft[1] > 0) camera.layers.enable(RAYS);
+    else camera.layers.disable(RAYS);
+    shadows.resize(level.shadow);
+    live.samples = level.samples;
     scale = 1;
     fresh = true;
-    player.setReflection(level.live ? live.texture : null);
     resize();
   };
   addEventListener('resize', resize);
@@ -149,7 +191,7 @@ async function start(): Promise<void> {
     },
   };
   traffic.update(0.016, time, car, facing.set(0, 0, 0), events, true);
-  relight();
+  shadows.add(scene);
 
   menu.onChange = (s, what) => {
     if (what === 'paint') player.setPaint(PAINTS[s.paint]!);
@@ -179,7 +221,7 @@ async function start(): Promise<void> {
     if (a === 'camera') {
       const names = { chase: 'Chase camera', far: 'Far camera', bonnet: 'Bonnet camera', cockpit: 'Cockpit camera' };
       hud.toast(names[view.next()]);
-      post.cut = true;
+      post.cut = fresh = true;
     } else if (a === 'reset') recover();
     else if (a === 'night') menu.set('night', !settings.night);
     else if (a === 'mute') {
@@ -260,9 +302,8 @@ async function start(): Promise<void> {
       }
       camera.getWorldDirection(facing);
       traffic.update(dt, time, car, facing, events);
-      city.street.updateSignals(time);
       const bend = input.controls.steer;
-      player.sync(car, env.night, Math.abs(bend) > 0.4 && car.speed < 14 ? Math.sign(bend) : 0, time);
+      player.sync(car, shared.uNight.value, Math.abs(bend) > 0.4 && car.speed < 14 ? Math.sign(bend) : 0, time);
       if (view.view === 'cockpit') player.dashboard.update(car);
       sound.update(car, input.horn, view.view === 'cockpit');
       hud.update(dt, car, traffic.positions());
@@ -272,31 +313,68 @@ async function start(): Promise<void> {
     (beacons.material as THREE.ShaderMaterial).uniforms['uOn']!.value = time % 1.6 < 0.9 ? 1 : 0;
     shared.uHeadDir.value.set(Math.sin(car.yaw), 0, Math.cos(car.yaw));
     shared.uHeadPos.value.set(car.x, 0.66, car.z).addScaledVector(shared.uHeadDir.value, 2.05);
-    if (level.live) {
-      live.update(middle.set(car.x, 0.95 + car.heave, car.z), [player.root, tyres.group], fresh);
-      if (fresh) player.setReflection(live.texture);
-    }
+    shared.uEye.value.copy(camera.position);
+    city.street.update(time, camera.position.x, camera.position.z);
+    shadows.update(camera, fresh);
+    live.update(middle.set(car.x, 0.95 + car.heave, car.z), [player.root, tyres.group], level.pace, fresh);
     fresh = false;
-    renderer.shadowMap.needsUpdate = true;
-    post.render(scene, camera, dt, env.sunDirection, 1, { now: player.now, before: player.before });
+    post.render(scene, camera, dt, { now: player.now, before: player.before });
   };
-  resize();
-  tick(0.016);
+
+  // All shaders are compiled side by side, then everything is drawn once behind the menu.
+  await pause();
+  const board = new THREE.PlaneGeometry(2, 2).deleteAttribute('normal'); // like the full-screen passes, or they would be compiled again
+  const boards = (list: readonly THREE.Material[]): THREE.Scene => {
+    const s = new THREE.Scene();
+    for (const m of list) s.add(new THREE.Mesh(board, m));
+    return s;
+  };
+  const jobs: [THREE.WebGLRenderTarget | null, THREE.Scene, THREE.Camera][] = [
+    [post.scene, scene, camera],
+    [shadows.target, shadows.scene, shadows.cameras[0]!],
+    [post.scene, boards([...post.materials, ...bake.materials, sky.material, live.material]), camera],
+    [null, boards([post.last]), camera],
+  ];
+  await Promise.all([
+    picturesLoaded(),
+    ...jobs.map(([target, what, from]) => {
+      renderer.setRenderTarget(target);
+      return renderer.compileAsync(what, from);
+    }),
+  ]);
+  step(0);
+  relight();
+  // The first drawing with each shader is slow, so wait here until the graphics card is through with it.
+  const drawn = async (): Promise<void> => {
+    const gl = renderer.getContext() as WebGL2RenderingContext;
+    const mark = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    if (!mark) return;
+    do await new Promise((r) => setTimeout(r, 8));
+    while (gl.clientWaitSync(mark, 0, 0) === gl.TIMEOUT_EXPIRED);
+    gl.deleteSync(mark);
+  };
+  for (let i = 0; i < 2; i++) {
+    tick(0.016);
+    await drawn();
+  }
+  last = performance.now();
+  clearInterval(show);
   menu.ready();
+  document.body.classList.add('ready');
   requestAnimationFrame(frame);
-  if (import.meta.env.DEV) Object.assign(window, { sim: { THREE, renderer, scene, camera, env, city, car, traffic, view, input, post, play, tick, menu, place, relight, live, settings } });
+  if (import.meta.env.DEV) Object.assign(window, { sim: { THREE, renderer, scene, camera, sky, shadows, bake, shared, city, player, car, traffic, view, input, post, play, tick, menu, place, relight, live, settings } });
 }
 
 /** Blinking red lamps on the tallest roofs. */
 function buildBeacons(city: City): THREE.Points {
   const g = new THREE.BufferGeometry().setFromPoints(city.beacons);
-  const m = new THREE.ShaderMaterial({
-    transparent: true,
-    depthWrite: false,
-    uniforms: { uNight: shared.uNight, uOn: { value: 1 } },
-    vertexShader: 'void main(){ vec4 p = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * p; gl_PointSize = clamp(1400.0 / -p.z, 2.0, 9.0); }',
-    fragmentShader: 'uniform float uNight, uOn; void main(){ float d = length(gl_PointCoord - 0.5) * 2.0; gl_FragColor = vec4(vec3(14.0, 0.7, 0.4) * uOn, smoothstep(1.0, 0.2, d) * uNight); }',
-  });
+  const m = plain(
+    'beacons',
+    'void main(){ vec4 p = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * p; gl_PointSize = clamp(1400.0 / -p.z, 2.0, 9.0); }',
+    'uniform float uNight, uOn; void main(){ float d = length(gl_PointCoord - 0.5) * 2.0; gl_FragColor = vec4(vec3(14.0, 0.7, 0.4) * uOn, smoothstep(1.0, 0.2, d) * uNight); }',
+    { ...OVERLAY, uniforms: { uOn: { value: 1 } } },
+  );
   const p = new THREE.Points(g, m);
   p.frustumCulled = false;
   return p;

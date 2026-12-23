@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
-import { enhance } from '../core/materials.ts';
+import { lit } from '../core/lit.ts';
 
 /** Shown on the back of the car. */
 const NAME = 'Thejan';
@@ -17,25 +17,32 @@ const LAYER = 0.0014;
 /** The name in raised metal letters that follow the curve of the bodywork. */
 export class NameBadge {
   readonly mesh: THREE.Mesh;
-  readonly material: THREE.MeshStandardMaterial;
+  private readonly material: THREE.ShaderMaterial;
 
   /** `at` is the middle of the name, on or near the surface of `panel`, which faces backwards. */
-  constructor(panel: THREE.Mesh, at: THREE.Vector3) {
+  constructor(panel: THREE.Mesh, at: THREE.Vector3, mirror: { value: THREE.Texture }) {
     const { cover, slope } = drawLetters(NAME);
-    this.material = enhance(
-      new THREE.MeshStandardMaterial({ alphaMap: cover, normalMap: slope, alphaTest: 0.5, alphaToCoverage: true }),
-      { key: 'car' },
-    );
+    this.material = lit({
+      key: 'badge',
+      mirror: 'cube',
+      rough: 0.26,
+      uniforms: { tCube: mirror, tMask: { value: cover }, tSlope: { value: slope } },
+      vertexPars: 'varying vec2 vAt;',
+      vertexMain: 'vAt = uv;',
+      fragmentPars: 'varying vec2 vAt; uniform sampler2D tMask, tSlope;',
+      surface: /* glsl */ `
+        if (texture2D(tMask, vAt).r < 0.5) discard;
+        vec3 n = texture2D(tSlope, vAt).xyz * 2.0 - 1.0, T = normalize(cross(vec3(0.0, 1.0, 0.0), G));
+        N = normalize(T * n.x + cross(G, T) * n.y + G * n.z);`,
+    });
     this.mesh = new THREE.Mesh(fit(panel, at), this.material);
-    this.mesh.receiveShadow = true;
   }
 
   /** Bright metal on dark paint, dark metal on light paint. */
   setPaint(paint: THREE.Color): void {
     const light = 0.21 * paint.r + 0.72 * paint.g + 0.07 * paint.b > 0.4;
-    this.material.color.setHex(light ? 0x1b1d20 : 0xf3f4f5);
-    this.material.metalness = light ? 0.5 : 0.7;
-    this.material.roughness = 0.26;
+    (this.material.uniforms['uColor']!.value as THREE.Color).setHex(light ? 0x1b1d20 : 0xf3f4f5);
+    (this.material.uniforms['uMake']!.value as THREE.Vector3).y = light ? 0.5 : 0.7;
   }
 }
 
