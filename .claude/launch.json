@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "city-drive", "runtimeExecutable": "pnpm", "runtimeArgs": ["dev", "--port", "28080", "--strictPort", "--host", "0.0.0.0"], "port": 28080 }
+  ]
+}
