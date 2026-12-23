@@ -16,6 +16,8 @@ export interface Paint {
   main: number;
   second: number;
   metal: number;
+  /** Coins; the first six come with the car. */
+  price?: number;
 }
 export const PAINTS: readonly Paint[] = [
   { name: 'Carmine', main: 0x8e0711, second: 0x0b0b0d, metal: 0.45 },
@@ -24,6 +26,31 @@ export const PAINTS: readonly Paint[] = [
   { name: 'Graphite', main: 0x23262a, second: 0x0a0a0b, metal: 0.65 },
   { name: 'Amber', main: 0xc25a02, second: 0x0b0b0d, metal: 0.4 },
   { name: 'Forest', main: 0x0b3a24, second: 0x0b0b0d, metal: 0.55 },
+  { name: 'Lagoon', main: 0x02665f, second: 0x0b0b0d, metal: 0.5, price: 250 },
+  { name: 'Sunflower', main: 0xd19a03, second: 0x0b0b0d, metal: 0.15, price: 300 },
+  { name: 'Plum', main: 0x3a0b45, second: 0x0b0b0d, metal: 0.6, price: 400 },
+  { name: 'Rose', main: 0xb8486a, second: 0x111113, metal: 0.4, price: 500 },
+  { name: 'Ice', main: 0x7fb4cc, second: 0x0b0b0d, metal: 0.7, price: 600 },
+  { name: 'Lime', main: 0x6f9e06, second: 0x0b0b0d, metal: 0.25, price: 750 },
+  { name: 'Champion', main: 0xa8791c, second: 0x0b0b0d, metal: 0.92, price: 1500 },
+];
+
+/** Colours for the rims. The first is how the car comes. */
+export interface Rims {
+  id: string;
+  name: string;
+  main: number;
+  rough: number;
+  metal: number;
+  price: number;
+}
+export const RIMS: readonly Rims[] = [
+  { id: 'stock', name: 'Black', main: 0x000000, rough: 0.4, metal: 0, price: 0 },
+  { id: 'silver', name: 'Silver', main: 0xb9bdc2, rough: 0.3, metal: 0.85, price: 150 },
+  { id: 'white', name: 'White', main: 0xd2d3cf, rough: 0.35, metal: 0, price: 200 },
+  { id: 'red', name: 'Red', main: 0x8c0a10, rough: 0.35, metal: 0.2, price: 250 },
+  { id: 'bronze', name: 'Bronze', main: 0x6e4524, rough: 0.34, metal: 0.8, price: 350 },
+  { id: 'gold', name: 'Gold', main: 0xb98a2c, rough: 0.28, metal: 0.9, price: 500 },
 ];
 
 interface Wheel {
@@ -43,6 +70,9 @@ export class PlayerCar {
   private readonly headLights: Lamp[] = [];
   private readonly signals: Lamp[] = [];
   private readonly paints: THREE.ShaderMaterial[][] = [[], []];
+  private readonly rims: THREE.ShaderMaterial[] = [];
+  /** Meshes that make up the outside of the car. */
+  private readonly skin: THREE.Mesh[] = [];
   private readonly badge: NameBadge;
   readonly dashboard = new Dashboard();
   readonly now = new THREE.Matrix4();
@@ -80,8 +110,10 @@ export class PlayerCar {
       if (/^Glass/.test(old.name)) {
         o.material = glass;
         o.renderOrder = 5;
+        this.skin.push(o);
         return;
       }
+      if (/^(Paint|Tire|Rim2)/.test(old.name)) this.skin.push(o);
       // The inside of the car would only repeat the shadow of its body.
       o.castShadow = !/^(Interior|Engine|License|BodyHood(Interior|Under)|Body(Turn|Tail|Head)|BodyWindshield|BodyDoor.(Handle|WindowGasket))|Brake(Pad|Disc)/.test(o.name);
       o.userData['cast'] = { layer: CAST.near } satisfies Cast;
@@ -97,6 +129,7 @@ export class PlayerCar {
         m = carPart(old, mirror, paint ? 1 : 0, /^(Interior|Floormat|Dashboard|Hardware)/.test(old.name) ? 1 : 0);
         seen.set(old, m);
         if (paint) this.paints[Number(paint[1]) - 1]!.push(m);
+        if (old.name === 'Rim1') this.rims.push(m);
         const lamp: Lamp = { color: old.emissive.clone(), glow: (m.uniforms['uGlow'] as { value: THREE.Vector3 }).value };
         if (/^Brakelight/.test(old.name)) this.brakeLights.push(lamp);
         if (/^Headlight/.test(old.name)) this.headLights.push(lamp);
@@ -153,6 +186,43 @@ export class PlayerCar {
       }
     });
     this.badge.setPaint(new THREE.Color(p.main));
+  }
+
+  setRims(r: Rims): void {
+    for (const m of this.rims) {
+      (m.uniforms['uColor']!.value as THREE.Color).setHex(r.main);
+      (m.uniforms['uMake']!.value as THREE.Vector3).set(r.rough, r.metal, 1);
+    }
+  }
+  /** The outside of the car as one shape, for the ghost in races. */
+  shell(): THREE.BufferGeometry {
+    this.root.updateMatrixWorld(true);
+    const back = this.root.matrixWorld.clone().invert();
+    const at = new THREE.Matrix4();
+    const turned = new THREE.Matrix3();
+    const v = new THREE.Vector3();
+    const pos: number[] = [];
+    const normal: number[] = [];
+    const index: number[] = [];
+    for (const m of this.skin) {
+      const g = m.geometry as THREE.BufferGeometry;
+      const [p, n] = [g.getAttribute('position'), g.getAttribute('normal')];
+      const base = pos.length / 3;
+      at.multiplyMatrices(back, m.matrixWorld);
+      turned.getNormalMatrix(at);
+      for (let i = 0; i < p.count; i++) {
+        v.fromBufferAttribute(p, i).applyMatrix4(at);
+        pos.push(v.x, v.y, v.z);
+        v.fromBufferAttribute(n, i).applyMatrix3(turned).normalize();
+        normal.push(v.x, v.y, v.z);
+      }
+      for (let i = 0; i < g.index!.count; i++) index.push(base + g.index!.getX(i));
+    }
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    out.setAttribute('normal', new THREE.Float32BufferAttribute(normal, 3));
+    out.setIndex(index);
+    return out;
   }
 
   sync(p: CarPhysics, night: number, indicator: number, time: number): void {

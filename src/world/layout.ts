@@ -12,6 +12,8 @@ export const MEDIAN_HALF = 1.5;
 /** Crossings and stop lines, measured back from the end of a street piece. */
 export const CROSSING = { from: 0.6, to: 3.8 };
 export const STOP_LINE = 5.2;
+/** Parking bays on small streets: where they start from each end of a piece, length, width, and their middle from the road's. */
+export const BAYS = { from: 9, len: 6.2, wide: 2.45, left: 4.75 } as const;
 
 export type RoadKind = 'avenue' | 'street';
 /** Where a road runs: 'z' roads sit at a fixed x and run along z. */

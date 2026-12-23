@@ -9,9 +9,18 @@ import { Reflections } from './core/reflections.ts';
 import { clamp } from './core/rng.ts';
 import { SunShadows } from './core/shadows.ts';
 import { Sky } from './core/sky.ts';
+import { Jobs } from './jobs/director.ts';
+import { Ghost } from './jobs/ghost.ts';
+import { Markers } from './jobs/markers.ts';
+import { planJobs } from './jobs/plan.ts';
+import { Progress, type Store } from './jobs/progress.ts';
+import { Net, spot } from './jobs/route.ts';
 import { Traffic } from './traffic/traffic.ts';
 import { Sound } from './ui/audio.ts';
+import { Garage } from './ui/garage.ts';
 import { el, Hud } from './ui/hud.ts';
+import { JobList } from './ui/jobList.ts';
+import { JobPanel } from './ui/jobPanel.ts';
 import { loadSettings, Menu, type Quality } from './ui/menu.ts';
 import { CarCamera } from './vehicle/camera.ts';
 import { TyreEffects } from './vehicle/effects.ts';
@@ -42,7 +51,10 @@ const LEVELS: Record<Quality, Level> = {
   medium: { pixels: 1.1, samples: 4, shadow: 1536, ao: true, blur: true, steady: true, soft: [1, 16], pace: 2 },
   low: { pixels: 0.8, samples: 2, shadow: 1024, ao: false, blur: false, steady: false, soft: [0, 0], pace: 3 },
 };
+/** Cars on the move for each setting. Every level of the player adds some, up to the most. */
 const TRAFFIC = [26, 58, 88];
+const MORE_CARS = 4;
+const MOST_CARS = 88;
 
 const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
 const ui = document.querySelector<HTMLElement>('#ui')!;
@@ -55,10 +67,22 @@ const pause = (): Promise<void> =>
     c.port2.postMessage(0);
   });
 
+/** The browser's storage, or nothing where it is switched off. */
+function storage(): Store | null {
+  try {
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+
 async function start(): Promise<void> {
   const settings = loadSettings();
   document.body.classList.toggle('night', settings.night);
-  const menu = new Menu(ui, settings);
+  const progress = new Progress(storage());
+  const garage = new Garage(progress, settings.paint);
+  const jobList = new JobList(progress);
+  const menu = new Menu(ui, settings, jobList.root, garage.root);
   await new Promise((r) => {
     requestAnimationFrame(() => setTimeout(r));
     setTimeout(r, 80);
@@ -91,7 +115,12 @@ async function start(): Promise<void> {
     buildCity(Math.min(16, renderer.capabilities.getMaxAnisotropy()), pause).then(step),
   ]);
   scene.add(sky.dome, city.group, player.root);
-  player.setPaint(PAINTS[settings.paint] ?? PAINTS[0]!);
+  garage.onLook = (paint, rims) => {
+    player.setPaint(paint);
+    player.setRims(rims);
+  };
+  garage.onPaint = (i) => menu.set('paint', i);
+  garage.refresh();
   await pause();
   const traffic = new Traffic(city.street.pieces, city.layout, city.street.parking);
   scene.add(traffic.group);
@@ -146,6 +175,19 @@ async function start(): Promise<void> {
   const home = city.street.pieces.find((p) => p.dir === 0 && p.road.index === 0 && p.from.j === 0)!;
   place(home, home.len * 0.55);
 
+  const net = new Net(city.street.pieces);
+  const markers = new Markers();
+  const ghost = new Ghost(() => player.shell(), storage());
+  scene.add(markers.group, ghost.mesh);
+  const jobs = new Jobs({
+    list: planJobs(net, city.shops, city.street.bays, city.street.parking, spot(home, home.len * 0.55)),
+    net, progress, markers, ghost, sound, car, traffic,
+    panel: new JobPanel(ui),
+    place: (q) => place(q.piece, q.s, q.piece.road.lanes.indexOf(q.left)),
+  });
+  progress.tune(car.tune);
+  garage.onTune = () => progress.tune(car.tune);
+
   const relight = (): void => {
     sky.setNight(renderer, settings.night);
     bake.light();
@@ -177,12 +219,19 @@ async function start(): Promise<void> {
   };
   addEventListener('resize', resize);
   applyLevel();
-  traffic.target = TRAFFIC[settings.traffic] ?? 58;
+  const crowd = (): void => {
+    const cars = Math.min(MOST_CARS, (TRAFFIC[settings.traffic] ?? 58) + MORE_CARS * (progress.level - 1));
+    traffic.target = Math.round(cars * (jobs.run?.job.traffic ?? 1));
+    document.body.classList.toggle('busy', !!jobs.run);
+  };
+  jobs.onTraffic = crowd;
+  crowd();
   let time = 20;
   const events = {
     crash: (v: number): void => {
       sound.crash(v);
       view.bump(v);
+      jobs.crash(v);
     },
     horn: (x: number, z: number): void => {
       const dx = x - car.x;
@@ -196,22 +245,55 @@ async function start(): Promise<void> {
   menu.onChange = (s, what) => {
     if (what === 'paint') player.setPaint(PAINTS[s.paint]!);
     if (what === 'night') relight();
-    if (what === 'traffic') traffic.target = TRAFFIC[s.traffic]!;
+    if (what === 'traffic') crowd();
     if (what === 'quality') applyLevel();
+  };
+  const listJobs = (): void => jobList.fill(jobs.list, jobs.wanted);
+  menu.onPage = (p) => {
+    garage.reset();
+    if (p === 'jobs') listJobs();
+    if (p === 'garage' && begun) view.face(car);
+    post.cut = true;
   };
   let begun = false;
   const play = (on: boolean): void => {
+    const first = !begun;
     document.body.classList.toggle('playing', on);
-    menu.show(!on, begun);
+    menu.show(!on, begun, !!jobs.run);
+    garage.reset();
     if (on) {
       sound.start();
-      if (!begun) view.snap(car);
+      if (first) {
+        view.snap(car);
+        // Somebody new is led to the first job.
+        if (!progress.stars && !jobs.wanted) {
+          jobs.guide(jobs.list[0]!);
+          hud.toast('Follow the arrows and stop in the ring', 5);
+        }
+      }
       begun = true;
-      view.orbit = false;
-      post.cut = true;
-    } else sound.pause(true);
+      if (first) menu.page = 'jobs';
+    } else {
+      sound.pause(true);
+      menu.turn(menu.page);
+    }
+    post.cut = true;
   };
   menu.onStart = () => play(true);
+  menu.onAgain = () => {
+    play(true);
+    jobs.again();
+  };
+  menu.onLeave = () => {
+    jobs.leave();
+    play(true);
+  };
+  jobList.onGuide = (job) => {
+    if (jobs.run) jobs.leave();
+    jobs.guide(job);
+    listJobs();
+    if (jobs.wanted) play(true);
+  };
   input.onAction = (a) => {
     if (a === 'pause') {
       if (begun) play(menu.open);
@@ -222,7 +304,11 @@ async function start(): Promise<void> {
       const names = { chase: 'Chase camera', far: 'Far camera', bonnet: 'Bonnet camera', cockpit: 'Cockpit camera' };
       hud.toast(names[view.next()]);
       post.cut = fresh = true;
-    } else if (a === 'reset') recover();
+    } else if (a === 'reset') {
+      if (!jobs.held) recover();
+    } else if (a === 'again') {
+      if (jobs.ended) jobs.again();
+    } else if (a === 'next') jobs.next();
     else if (a === 'night') menu.set('night', !settings.night);
     else if (a === 'mute') {
       sound.setMuted(!sound.muted);
@@ -296,20 +382,24 @@ async function start(): Promise<void> {
       shared.uTime.value = time;
       if (begun) {
         input.update(dt, car.speed);
-        car.update(dt, input.controls);
+        car.update(dt, jobs.held ? { throttle: 0, brake: 0, steer: input.controls.steer, handbrake: true } : input.controls);
         walls();
         tyres.update(dt, car);
       }
       camera.getWorldDirection(facing);
       traffic.update(dt, time, car, facing, events);
+      if (begun) jobs.update(dt, time);
       const bend = input.controls.steer;
       player.sync(car, shared.uNight.value, Math.abs(bend) > 0.4 && car.speed < 14 ? Math.sign(bend) : 0, time);
       if (view.view === 'cockpit') player.dashboard.update(car);
       sound.update(car, input.horn, view.view === 'cockpit');
-      hud.update(dt, car, traffic.positions());
+      hud.update(dt, car, traffic.positions(), jobs.marks());
     }
-    view.orbit = !begun;
-    view.update(paused ? 0.0001 : dt, car, input.lookBack, time, player.body);
+    // Behind the garage page the camera goes round the car.
+    view.orbit = !begun || (menu.open && menu.page === 'garage');
+    view.bay = jobs.run?.job.kind === 'parking' ? jobs.run.job.bay : null;
+    view.update(paused && !view.orbit ? 0.0001 : dt, car, input.lookBack, time, player.body);
+    if (paused && view.orbit) traffic.show(time, car, camera.getWorldDirection(facing), 9);
     (beacons.material as THREE.ShaderMaterial).uniforms['uOn']!.value = time % 1.6 < 0.9 ? 1 : 0;
     shared.uHeadDir.value.set(Math.sin(car.yaw), 0, Math.cos(car.yaw));
     shared.uHeadPos.value.set(car.x, 0.66, car.z).addScaledVector(shared.uHeadDir.value, 2.05);
@@ -329,7 +419,7 @@ async function start(): Promise<void> {
     for (const m of list) s.add(new THREE.Mesh(board, m));
     return s;
   };
-  const jobs: [THREE.WebGLRenderTarget | null, THREE.Scene, THREE.Camera][] = [
+  const passes: [THREE.WebGLRenderTarget | null, THREE.Scene, THREE.Camera][] = [
     [post.scene, scene, camera],
     [shadows.target, shadows.scene, shadows.cameras[0]!],
     [post.scene, boards([...post.materials, ...bake.materials, sky.material, live.material]), camera],
@@ -337,7 +427,7 @@ async function start(): Promise<void> {
   ];
   await Promise.all([
     picturesLoaded(),
-    ...jobs.map(([target, what, from]) => {
+    ...passes.map(([target, what, from]) => {
       renderer.setRenderTarget(target);
       return renderer.compileAsync(what, from);
     }),
@@ -360,10 +450,11 @@ async function start(): Promise<void> {
   }
   last = performance.now();
   clearInterval(show);
+  if (progress.stars) menu.turn('jobs');
   menu.ready();
   document.body.classList.add('ready');
   requestAnimationFrame(frame);
-  if (import.meta.env.DEV) Object.assign(window, { sim: { THREE, renderer, scene, camera, sky, shadows, bake, shared, city, player, car, traffic, view, input, post, play, tick, menu, place, relight, live, settings } });
+  if (import.meta.env.DEV) Object.assign(window, { sim: { THREE, renderer, scene, camera, sky, shadows, bake, shared, city, player, car, traffic, view, input, post, play, tick, menu, place, relight, live, settings, jobs, progress, garage } });
 }
 
 /** Blinking red lamps on the tallest roofs. */

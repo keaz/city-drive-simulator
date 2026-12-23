@@ -76,6 +76,8 @@ interface Parked {
   vx: number;
   vz: number;
   w: number;
+  /** Where it was parked. */
+  spot: ParkedSpot;
   /** Where its body, its wheels and the dark patch under it are drawn. */
   at: THREE.Matrix4;
   wheels: THREE.Matrix4[];
@@ -113,7 +115,7 @@ export class Traffic {
     for (const p of parking) {
       const spec = this.pickModel(kinds);
       const m = (): THREE.Matrix4 => new THREE.Matrix4();
-      const c: Parked = { spec, color: new THREE.Color(this.rng.pick(spec.colors)), id: this.born++, x: p.x, z: p.z, yaw: p.yaw, vx: 0, vz: 0, w: 0, at: m(), wheels: [m(), m(), m(), m()], under: m() };
+      const c: Parked = { spec, color: new THREE.Color(this.rng.pick(spec.colors)), id: this.born++, x: p.x, z: p.z, yaw: p.yaw, vx: 0, vz: 0, w: 0, spot: p, at: m(), wheels: [m(), m(), m(), m()], under: m() };
       settle(c);
       this.parked.push(c);
     }
@@ -227,6 +229,15 @@ export class Traffic {
     for (const c of [...this.cars]) if (Math.hypot(c.x - x, c.z - z) < r) this.remove(c);
   }
 
+  /** Puts parked cars that were pushed back into their bays. */
+  tidy(x: number, z: number, r: number): void {
+    for (const c of this.parked) {
+      if (Math.hypot(c.x - x, c.z - z) > r) continue;
+      Object.assign(c, { x: c.spot.x, z: c.spot.z, yaw: c.spot.yaw, vx: 0, vz: 0, w: 0 });
+      settle(c);
+    }
+  }
+
   private remove(c: Car): void {
     this.cars.splice(this.cars.indexOf(c), 1);
     const i = c.lane.cars.indexOf(c);
@@ -298,7 +309,13 @@ export class Traffic {
 
   update(dt: number, time: number, player: CarPhysics, view: THREE.Vector3, events: TrafficEvents, first = false): void {
     for (const c of [...this.cars]) if (Math.hypot(c.x - player.x, c.z - player.z) > RANGE) this.remove(c);
-    while (this.cars.length > this.target) this.remove(this.cars[this.cars.length - 1]!);
+    // Too many cars: some of those that cannot be seen drive home.
+    for (let i = this.cars.length - 1; i >= 0 && this.cars.length > this.target; i--) {
+      const c = this.cars[i]!;
+      const [dx, dz] = [c.x - player.x, c.z - player.z];
+      const d = Math.hypot(dx, dz);
+      if (d > 230 || (d > 45 && dx * view.x + dz * view.z < 0)) this.remove(c);
+    }
     this.spawn(player.x, player.z, first, view);
 
     for (const c of this.cars) {
@@ -354,7 +371,7 @@ export class Traffic {
       this.pose(c, dt);
     }
     this.hit(player, dt, events);
-    this.draw(time, player, view);
+    this.show(time, player, view);
   }
 
   private pose(c: Car, dt: number): void {
@@ -451,8 +468,8 @@ export class Traffic {
     }
   }
 
-  /** Puts every car that can be seen into the pictures. */
-  private draw(time: number, eye: { x: number; z: number }, view: THREE.Vector3): void {
+  /** Puts every car that can be seen into the pictures, except those nearer than `clear`. */
+  show(time: number, eye: { x: number; z: number }, view: THREE.Vector3, clear = 0): void {
     for (const f of this.fleets.values()) f.begin();
     this.wheels.begin();
     let lit = 0;
@@ -461,7 +478,7 @@ export class Traffic {
     const away = (c: { x: number; z: number }): number => {
       const [dx, dz] = [c.x - eye.x, c.z - eye.z];
       const d = Math.hypot(dx, dz);
-      return d > CLOSE + 10 && dx * view.x + dz * view.z < -10 ? Infinity : d; // behind the camera
+      return d < clear || (d > CLOSE + 10 && dx * view.x + dz * view.z < -10) ? Infinity : d; // behind the camera
     };
     for (const c of this.parked) {
       const d = away(c);
@@ -491,8 +508,8 @@ export class Traffic {
     this.glow.instanceMatrix.needsUpdate = true;
   }
 
-  /** Positions for the map. */
-  *positions(): Generator<{ x: number; z: number }> {
+  /** The cars on the move, for the map and for close passes. */
+  *positions(): Generator<Readonly<Pick<Car, 'x' | 'z' | 'yaw' | 'v' | 'spec'>>> {
     for (const c of this.cars) yield c;
   }
   get count(): number {

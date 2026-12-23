@@ -1,6 +1,7 @@
 # City Drive
 
-A car simulator for the web browser: free driving through a modern city with traffic, by day or night.
+A car simulator for the web browser: drive freely through a modern city with traffic, by day or night, or take one of 26
+jobs in its streets and make your car better with what you earn.
 
 ## Run
 
@@ -25,10 +26,29 @@ result, so later starts take about a second. If the game does not run smoothly, 
 | H | Horn |
 | N | Day or night |
 | R | Put the car back on the road |
+| J | Show the way to the next job |
+| Enter | Try the same job again |
 | M | Sound on or off |
 | Esc or P | Pause |
 
 Gamepads and touch screens work too. Drag with the mouse to look around the car.
+
+## Jobs, levels and garage
+
+Coloured rings in the streets and dots on the map mark the jobs. Stop inside a ring to start.
+
+| Job | What to do |
+| --- | --- |
+| Delivery | Bring goods from a shop to one or more others in time. Every crash damages them. |
+| Race | Pass the gates in order. Your best run drives along as a ghost. |
+| Drift run | Slide for points. Steer on full throttle; every change of side multiplies them. |
+| Parking | Into the marked bay without touching anything. |
+
+Every job has three stars. Stars raise the level, which opens more jobs and brings more traffic. Jobs, close passes and
+clean driving earn coins for paints, wheels, engine, tyres and brakes in the garage (pause menu). Nothing can be lost:
+a job that went wrong starts again at once.
+
+Progress is saved in the browser, separately on each device. Clearing the site data in the browser starts a new game.
 
 ## The name on the car
 
@@ -38,7 +58,7 @@ The back of the car shows the name "Thejan". To change it, edit `NAME` at the to
 
 | Command | What it does |
 | --- | --- |
-| `pnpm test` | Checks the car physics and the traffic |
+| `pnpm test` | Checks the car physics, the traffic, the jobs and the saved progress |
 | `pnpm typecheck` | Checks the types |
 | `pnpm build` | Makes the finished game in `dist/` |
 | `pnpm assets` | Rebuilds `public/assets/` from the downloads in `raw-assets/` |
@@ -64,9 +84,12 @@ direction.
 - `src/vehicle`: car physics (tyres, weight shift, gearbox), the car model, cameras, input.
 - `src/world`: street plan, roads, buildings, trees, street furniture. All of it is generated in code.
 - `src/traffic`: the other cars and how they drive.
+- `src/jobs`: the jobs, their rules, rings and gates, levels and saving. The list is made from the city's own shops, bays
+  and streets. The tests drive every delivery and race and park in every bay, to make sure that the times are
+  fair.
 - `src/core`: sky, light, shadows, reflections and picture effects. All materials share the light code in `light.ts`.
   `bake.ts` works out at the start how light bounces between the buildings.
-- `src/ui`: menu, dashboard and sound. The sound is generated in code.
+- `src/ui`: menu, garage, dashboard, job cards and sound. The sound is generated in code.
 
 ## Credits
 

@@ -48,8 +48,36 @@ export const CAR = {
   grip: 1.12,
 } as const;
 
+/** Changes to the standard car: parts from the garage, and drift tyres. */
+export interface Tune {
+  /** Engine torque, tyre grip and brake force, 1 = standard. */
+  power: number;
+  grip: number;
+  brakes: number;
+  /** 1 lets the rear slide and hold the slide on the throttle; 0 is the normal car. */
+  loose: number;
+}
+
 const G = 9.81;
 const STEP = 1 / 240;
+/** Drift tyres. They let a car slide round a crossing of this city, in a circle of about 6 m. */
+const DRIFT = {
+  /** Slide angle at full steering, rad, and how much more the handbrake gives. */
+  wide: 0.75,
+  hand: 0.25,
+  /** How firmly the car is held at that angle, Nm per rad and per rad/s. */
+  push: 36000,
+  damp: 15000,
+  /** From this speed on the engine gives less than half, m/s. */
+  calm: 10.5,
+  /** Less grip at the back, more wheel spin, less steering lock. */
+  rear: 0.16,
+  spin: 0.36,
+  lock: 0.2,
+  /** Push along the way and into the bend while sliding on the throttle, m/s². */
+  carry: 4.5,
+  bend: 5.5,
+};
 
 /** Engine torque in Nm at full throttle. */
 export function engineTorque(rpm: number): number {
@@ -89,6 +117,7 @@ export class CarPhysics {
   accelLat = 0;
   odometer = 0;
   readonly wheels: readonly WheelState[];
+  readonly tune: Tune = { power: 1, grip: 1, brakes: 1, loose: 0 };
   /** Ground height below a world point. */
   ground: (x: number, z: number) => number = () => 0;
 
@@ -128,6 +157,11 @@ export class CarPhysics {
   get speed(): number {
     return Math.hypot(this.vx, this.vz);
   }
+  /** Angle between where the car points and where it goes, rad. Positive when it slides to its left. */
+  get slideAngle(): number {
+    const { vx, vz } = this;
+    return this.speed < 1 ? 0 : Math.atan2(vx * Math.cos(this.yaw) - vz * Math.sin(this.yaw), this.forwardSpeed);
+  }
   /** The most any tyre is sliding: 0 when all roll, 1 and up when they squeal. */
   get slide(): number {
     let m = 0;
@@ -163,8 +197,9 @@ export class CarPhysics {
     // --- Steering. Less lock at speed, and the driver steers into a slide by a little.
     const v = Math.abs(vf);
     const maxSteer = 0.6 / (1 + Math.pow(v / 13, 1.55)) + 0.022;
+    const { tune } = this;
     const slideAngle = v > 5 && vf > 0 ? Math.atan2(vl, v) : 0;
-    const target = clamp(c.steer * maxSteer + slideAngle * 0.55, -0.62, 0.62);
+    const target = clamp(c.steer * maxSteer * (1 - DRIFT.lock * tune.loose) + slideAngle * (0.55 + 0.2 * tune.loose), -0.62, 0.62);
     this.steer += clamp(target - this.steer, -h * 3.4, h * 3.4);
 
     // --- Engine and gearbox.
@@ -186,7 +221,8 @@ export class CarPhysics {
       if (roadRpm > up && this.gear < CAR.gears.length) this.change(this.gear + 1);
       else if (roadRpm < down && this.gear > 1) this.change(this.gear - 1);
     }
-    let drive = this.shift > 0 ? 0 : engineTorque(this.rpm) * this.throttle * ratio * 0.9;
+    let drive = this.shift > 0 ? 0 : engineTorque(this.rpm) * tune.power * this.throttle * ratio * 0.9;
+    drive /= 1 + tune.loose * Math.pow(this.speed / DRIFT.calm, 4);
     if (this.shift === 0 && this.throttle < 0.05)
       drive -= Math.sign(drivenSpin) * 38 * Math.abs(ratio) * clamp(wheelRpm / 3000, 0, 1);
 
@@ -213,15 +249,16 @@ export class CarPhysics {
       const rollV = pz * cs + px * sn;
       const sideV = px * cs - pz * sn;
 
-      const mu = CAR.grip * (1.06 - 0.06 * (w.load / 3800)) * (isFront ? 0.98 : 1.03);
+      const mu = CAR.grip * tune.grip * (1.06 - 0.06 * (w.load / 3800)) * (isFront ? 0.98 : 1.03 - DRIFT.rear * tune.loose);
       const base = Math.max(Math.abs(rollV), 2.5);
       const hand = c.handbrake && !isFront;
-      let brakeT = this.brake * CAR.brakeTorque * (isFront ? 0.34 : 0.16);
-      let driveT = drive * w.driven;
+      let brakeT = this.brake * CAR.brakeTorque * tune.brakes * (isFront ? 0.34 : 0.16);
+      // Drift tyres need rear-wheel drive.
+      let driveT = drive * (w.driven + (isFront ? -0.15 : 0.15) * tune.loose);
       const slipLong = (w.spin * CAR.radius - rollV) / base;
       // Anti-lock brakes and traction control keep the car easy to drive; the handbrake skips both.
       if (slipLong < -0.13 && v > 2) brakeT *= 0.25;
-      if (slipLong * Math.sign(ratio) > 0.13 && !c.handbrake) driveT *= 0.12;
+      if (slipLong * Math.sign(ratio) > 0.13 + DRIFT.spin * tune.loose && !c.handbrake) driveT *= 0.12;
       if (hand) brakeT += CAR.handbrakeTorque * 0.5;
 
       const sl = slipLong / 0.1;
@@ -250,7 +287,21 @@ export class CarPhysics {
     fx -= 1.4 * vl * Math.abs(vl);
     if (!c.handbrake && v > 6) {
       const wantYaw = (vf * Math.tan(this.steer)) / (L * (1 + (vf * vf) / 900));
-      torque += clamp(wantYaw - this.yawRate, -0.6, 0.6) * 3600;
+      torque += clamp(wantYaw - this.yawRate, -0.6, 0.6) * 3600 * (1 - 0.64 * tune.loose);
+    }
+    if (tune.loose > 0 && vf > -1 && v + Math.abs(vl) > 2.5) {
+      // With drift tyres, steering on the throttle sets how wide the car slides, and it straightens by itself.
+      const want = -c.steer * Math.max(this.throttle * DRIFT.wide, c.handbrake ? DRIFT.wide + DRIFT.hand : 0);
+      const turning = fx / CAR.mass / Math.max(4, v);
+      const angle = Math.atan2(vl, vf);
+      torque += tune.loose * (clamp(angle - want, -0.8, 0.8) * DRIFT.push - (this.yawRate - turning) * DRIFT.damp);
+      // The throttle carries it through the slide, and the slide pulls it into the bend.
+      const share = tune.loose * this.throttle * clamp((Math.abs(angle) - 0.1) / 0.4, 0, 1) * CAR.mass;
+      const u = Math.max(1, Math.hypot(vl, vf));
+      const on = DRIFT.carry * Math.max(0, 1 - (u / DRIFT.calm) ** 2) * share;
+      const into = DRIFT.bend * c.steer * share * Math.min(1, u / 5);
+      fx += (vl * on + vf * into) / u;
+      fz += (vf * on - vl * into) / u;
     }
 
     const al = fx / CAR.mass;

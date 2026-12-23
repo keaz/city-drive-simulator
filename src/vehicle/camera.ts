@@ -16,8 +16,14 @@ export class CarCamera {
   private dist = 5.6;
   private drag = { x: 0, y: 0, at: -10 };
   private angle = 0.35;
+  private round = 6.1;
   private shake = 0;
   private readonly look = new THREE.Vector3();
+  private readonly at = new THREE.Vector3();
+  /** The bay to park in, if there is one: seen from above, so that it stays in sight when the car backs into it. */
+  bay: { x: number; z: number; yaw: number } | null = null;
+  private lot = { x: 0, z: 0, yaw: 0 };
+  private high = 0;
   /** Is this point inside a building? Used to keep the camera out of walls. */
   blocked: (x: number, z: number) => boolean = () => false;
 
@@ -46,6 +52,29 @@ export class CarCamera {
     this.drag.x = this.drag.y = 0;
   }
 
+  /** The circle round the car starts at its front. */
+  face(p: CarPhysics): void {
+    this.angle = p.yaw + 0.7;
+    this.round = 6.1;
+  }
+
+  /** Moves the camera to its place for parking: behind and above, in line with the bay, whichever way the car points. */
+  private above(dt: number, p: CarPhysics, back: boolean): void {
+    if (this.bay) this.lot = this.bay;
+    const { x, z, yaw } = this.lot;
+    const s = Math.sin(yaw);
+    const c = Math.cos(yaw);
+    const along = (p.x - x) * s + (p.z - z) * c;
+    const left = (p.x - x) * c - (p.z - z) * s;
+    const near = this.bay && Math.abs(along) < 45 && Math.abs(left) < 12 && Math.cos(p.yaw - yaw) > 0.3;
+    this.high += ((near ? 1 : 0) - this.high) * damp(1.8, dt);
+    if (back || this.high < 0.002) return;
+    const w = this.high * this.high * (3 - 2 * this.high);
+    const beside = -4.2 + (left + 3) * 0.2;
+    this.camera.position.lerp(this.at.set(x + s * (along - 14) + c * beside, 8, z + c * (along - 14) - s * beside), w);
+    this.look.lerp(this.at.set(p.x - s * 4, 0.4, p.z - c * 4), w);
+  }
+
   bump(strength: number): void {
     this.shake = Math.min(1, this.shake + strength * 0.07);
   }
@@ -60,9 +89,16 @@ export class CarCamera {
 
     if (this.orbit) {
       this.angle += dt * 0.11;
-      const r = 6.1;
+      const [sx, cz] = [Math.sin(this.angle), Math.cos(this.angle)];
+      let free = 6.1;
+      for (let r = 3; r <= 6.7; r += 0.4)
+        if (this.blocked(p.x + sx * r, p.z + cz * r)) {
+          free = Math.max(2.8, r - 0.8);
+          break;
+        }
+      this.round += (free - this.round) * damp(4, dt);
       const h = 1.15 + 0.55 * Math.sin(this.angle * 0.7);
-      cam.position.set(p.x + Math.sin(this.angle) * r, h, p.z + Math.cos(this.angle) * r);
+      cam.position.set(p.x + sx * this.round, h, p.z + cz * this.round);
       cam.up.set(0, 1, 0);
       cam.lookAt(p.x, 0.62, p.z);
       fov = 42;
@@ -106,6 +142,7 @@ export class CarCamera {
       cam.position.set(p.x - sx * this.dist + wob(1.1) * 0.3, h + wob(1.3) * 0.25, p.z - cz * this.dist);
       const ahead = far ? 3.4 : 2.6;
       this.look.set(p.x + sx * ahead, (far ? 0.95 : 1.02) + p.heave * 0.5, p.z + cz * ahead);
+      this.above(dt, p, back);
       cam.up.set(0, 1, 0);
       cam.lookAt(this.look);
       cam.rotateZ(clamp(-p.accelLat * 0.0016, -0.02, 0.02) + wob(0.9) * 0.02);
@@ -114,8 +151,9 @@ export class CarCamera {
     // On an upright phone, see at least as much to the sides as is needed to drive.
     if (cam.aspect < 1) fov = Math.max(fov, THREE.MathUtils.radToDeg(2 * Math.atan(0.42 / cam.aspect)));
     cam.fov += (fov - cam.fov) * damp(this.orbit ? 8 : 5, dt);
-    // Behind the menu, the car stands to the right of the panel.
-    if (this.orbit && innerWidth > 860) cam.setViewOffset(innerWidth, innerHeight, -innerWidth * 0.17, 0, innerWidth, innerHeight);
+    // Behind the menu, the car stands to the right of the panel, or on narrow screens above the middle.
+    const [w, h] = [innerWidth, innerHeight];
+    if (this.orbit) cam.setViewOffset(w, h, w > 860 ? w * -0.17 : w > 640 ? w * -0.27 : 0, w > 640 ? 0 : h * 0.12, w, h);
     else if (cam.view?.enabled) cam.clearViewOffset();
     cam.near = this.view === 'cockpit' && !this.orbit ? 0.05 : 0.2;
     cam.updateProjectionMatrix();

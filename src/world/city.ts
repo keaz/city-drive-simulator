@@ -6,6 +6,7 @@ import { ColliderMap } from './colliders.ts';
 import { buildStreet, type Street } from './furniture.ts';
 import { buildLayout, type CityLayout } from './layout.ts';
 import { buildRoads, type Photo } from './roads.ts';
+import type { ShopSpot } from './shops.ts';
 
 export interface City {
   layout: CityLayout;
@@ -13,6 +14,7 @@ export interface City {
   colliders: ColliderMap;
   beacons: THREE.Vector3[];
   street: Street;
+  shops: readonly ShopSpot[];
   /** Notes for the light: heights and colours, lamps, tree crowns. */
   plan: Plan;
   /** Area the light is worked out for: x0, z0, width, depth. */
@@ -51,5 +53,5 @@ export async function buildCity(anisotropy: number, pause: () => Promise<void>):
   });
   const pad = 110;
   const { x0, x1, z0, z1 } = layout.bounds;
-  return { layout, group, colliders, beacons: b.beacons, street, plan, area: [x0 - pad, z0 - pad, x1 - x0 + pad * 2, z1 - z0 + pad * 2] };
+  return { layout, group, colliders, beacons: b.beacons, street, shops: b.shops, plan, area: [x0 - pad, z0 - pad, x1 - x0 + pad * 2, z1 - z0 + pad * 2] };
 }

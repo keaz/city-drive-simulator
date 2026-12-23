@@ -1,4 +1,3 @@
-import { PAINTS } from '../vehicle/playerCar.ts';
 import { el } from './hud.ts';
 
 export type Quality = 'high' | 'medium' | 'low';
@@ -26,17 +25,28 @@ export function saveSettings(s: Settings): void {
   }
 }
 
+export type Page = 'jobs' | 'garage' | 'settings';
+
 /** Start and pause screen. */
 export class Menu {
   readonly root = el('div', 'menu');
   private readonly go: HTMLButtonElement;
+  private readonly job = el('div', 'running');
+  private readonly pages: Record<Page, HTMLElement>;
+  private readonly tabs = new Map<Page, HTMLButtonElement>();
   open = true;
+  page: Page = 'settings';
   onStart: () => void = () => undefined;
   onChange: (s: Settings, what: keyof Settings) => void = () => undefined;
+  onPage: (p: Page) => void = () => undefined;
+  onAgain: () => void = () => undefined;
+  onLeave: () => void = () => undefined;
   private readonly settings: Settings;
 
-  constructor(parent: HTMLElement, settings: Settings) {
+  constructor(parent: HTMLElement, settings: Settings, jobs: HTMLElement, garage: HTMLElement) {
     this.settings = settings;
+    const setup = el('div');
+    this.pages = { jobs, garage, settings: setup };
     const panel = el('div', 'panel');
     panel.append(el('h1', '', 'City Drive'));
     this.go = el('button', 'go', 'Loading');
@@ -44,19 +54,24 @@ export class Menu {
     this.go.onclick = () => this.onStart();
     panel.append(this.go);
 
-    const swatches = el('div', 'swatches');
-    PAINTS.forEach((p, i) => {
-      const b = el('button', 'swatch');
-      b.style.setProperty('--c', `#${p.main.toString(16).padStart(6, '0')}`);
-      b.title = p.name;
-      b.setAttribute('aria-label', `Paint: ${p.name}`);
-      b.onclick = () => this.set('paint', i);
-      swatches.append(b);
-    });
-    panel.append(this.row('Paint', swatches));
-    panel.append(this.row('Time', this.choice('night', [['Day', false], ['Night', true]])));
-    panel.append(this.row('Traffic', this.choice('traffic', [['Light', 0], ['Normal', 1], ['Heavy', 2]])));
-    panel.append(this.row('Graphics', this.choice('quality', [['High', 'high'], ['Medium', 'medium'], ['Low', 'low']])));
+    for (const [text, act] of [['Restart job', () => this.onAgain()], ['Leave job', () => this.onLeave()]] as const) {
+      const b = el('button', '', text);
+      b.onclick = act;
+      this.job.append(b);
+    }
+    const bar = el('div', 'choice tabs');
+    for (const [p, name] of [['jobs', 'Jobs'], ['garage', 'Garage'], ['settings', 'Settings']] as const) {
+      const b = el('button', '', name);
+      b.onclick = () => this.turn(p);
+      this.tabs.set(p, b);
+      bar.append(b);
+    }
+    panel.append(this.job, bar, jobs, garage, setup);
+    this.job.hidden = true;
+
+    setup.append(this.row('Time', this.choice('night', [['Day', false], ['Night', true]])));
+    setup.append(this.row('Traffic', this.choice('traffic', [['Light', 0], ['Normal', 1], ['Heavy', 2]])));
+    setup.append(this.row('Graphics', this.choice('quality', [['High', 'high'], ['Medium', 'medium'], ['Low', 'low']])));
 
     const keys = el(
       'dl',
@@ -69,11 +84,13 @@ export class Menu {
        <div><dt>H</dt><dd>Horn</dd></div>
        <div><dt>N</dt><dd>Day or night</dd></div>
        <div><dt>R</dt><dd>Put the car back on the road</dd></div>
+       <div><dt>J</dt><dd>Show the way to the next job</dd></div>
+       <div><dt>Enter</dt><dd>Try the same job again</dd></div>
        <div><dt>M</dt><dd>Sound on or off</dd></div>
        <div><dt>Esc</dt><dd>Pause</dd></div>`,
     );
-    panel.append(keys);
-    panel.append(
+    setup.append(
+      keys,
       el(
         'p',
         'credits',
@@ -83,6 +100,17 @@ export class Menu {
     this.root.append(panel);
     parent.append(this.root);
     this.mark();
+    this.turn(this.page);
+  }
+
+  /** Opens one of the three pages. */
+  turn(p: Page): void {
+    this.page = this.root.dataset['page'] = p;
+    for (const k of Object.keys(this.pages) as Page[]) {
+      this.pages[k].hidden = k !== p;
+      this.tabs.get(k)!.setAttribute('aria-pressed', String(k === p));
+    }
+    this.onPage(p);
   }
 
   private row(label: string, control: HTMLElement): HTMLElement {
@@ -108,8 +136,7 @@ export class Menu {
     this.onChange(this.settings, key);
   }
   private mark(): void {
-    this.root.querySelectorAll('.swatch').forEach((b, i) => b.setAttribute('aria-pressed', String(i === this.settings.paint)));
-    this.root.querySelectorAll<HTMLElement>('.choice button').forEach((b) =>
+    this.root.querySelectorAll<HTMLElement>('.row .choice button').forEach((b) =>
       b.setAttribute('aria-pressed', String(String(this.settings[b.dataset['key'] as keyof Settings]) === b.dataset['value'])),
     );
   }
@@ -121,8 +148,10 @@ export class Menu {
     this.go.textContent = 'Drive';
     this.go.focus({ preventScroll: true });
   }
-  show(on: boolean, again = false): void {
+  /** `job` offers to restart or leave the job that runs. */
+  show(on: boolean, again = false, job = false): void {
     this.open = on;
+    this.job.hidden = !job;
     this.root.classList.toggle('off', !on);
     if (again) this.go.textContent = 'Continue';
     if (on) this.go.focus({ preventScroll: true });

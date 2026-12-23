@@ -5,7 +5,7 @@ import { Rng } from '../core/rng.ts';
 import type { ColliderMap } from './colliders.ts';
 import { GeoBuilder } from './geometry.ts';
 import { at, buildPieces, signal, type Lamp, type Piece } from './lanes.ts';
-import { CORNER, KERB_H, STOP_LINE, type CityLayout } from './layout.ts';
+import { BAYS, CORNER, KERB_H, STOP_LINE, type CityLayout } from './layout.ts';
 import { Reach, scatter, type Placement } from './scatter.ts';
 import type { ShopSpot } from './shops.ts';
 import { buildTrees, bush, CROWN, hedge, hedgeCore, hedgeMaterial, LEAF, leafMaterial, tuft, type LeafSheet, type Tree } from './trees.ts';
@@ -16,9 +16,17 @@ export interface ParkedSpot {
   yaw: number;
 }
 
+/** A marked parking bay with no car in it. */
+export interface Bay extends ParkedSpot {
+  piece: Piece;
+  /** Its middle, m from the start of the street piece. */
+  s: number;
+}
+
 export interface Street {
   group: THREE.Group;
   parking: ParkedSpot[];
+  bays: Bay[];
   pieces: Piece[];
   /** Changes the lamps of every signal to match the time, and the trees to match the place. */
   update: (time: number, x: number, z: number) => void;
@@ -52,6 +60,7 @@ export async function buildStreet(
   const poles: Placement[] = [];
   const heads: (Head & Placement)[] = [];
   const parking: ParkedSpot[] = [];
+  const bays: Bay[] = [];
   const hedges: Placement[] = [];
   const lavender: Placement[] = [];
   const grasses: Placement[] = [];
@@ -138,13 +147,21 @@ export async function buildStreet(
     // --- Parked cars in the bays of small streets.
     if (!big)
       for (let k = 0; ; k++) {
-        const s = p.len - 9 - 6.2 * k - 3.1;
-        if (s < 9 + 3.1) break;
-        // Bays are marked from the nearer end, so keep clear of the middle where they meet.
-        const fromEnd = p.len - s < s ? p.len - 12.1 - 6.2 * k : s;
-        if (Math.abs(fromEnd - p.len / 2) < 4 || rng.chance(0.34)) continue;
-        const q = at(p, fromEnd, 4.75 + rng.range(-0.06, 0.08));
-        parking.push({ ...q, yaw: yaw + rng.range(-0.015, 0.015) });
+        const edge = BAYS.from + BAYS.len / 2;
+        let s = p.len - edge - BAYS.len * k;
+        if (s < edge) break;
+        if (Math.abs(s - p.len / 2) < 4) continue;
+        const free = rng.chance(0.34);
+        // Bays are marked from the nearer end, and the middle, where the two rows meet, stays empty.
+        if (s < p.len / 2) s = edge + BAYS.len * Math.round((s - edge) / BAYS.len);
+        const room = Math.abs(s - p.len / 2) > BAYS.len / 2;
+        if (free) {
+          if (room) bays.push({ piece: p, s, ...at(p, s, BAYS.left), yaw });
+          continue;
+        }
+        const q = at(p, s, BAYS.left + rng.range(-0.06, 0.08));
+        const turned = yaw + rng.range(-0.015, 0.015);
+        if (room) parking.push({ ...q, yaw: turned });
       }
     // --- Signals: one by the stop line, one across the junction.
     const a = at(p, p.len - STOP_LINE + 0.3, h + 0.55);
@@ -473,7 +490,7 @@ export async function buildStreet(
     updateSignals(time);
     reach.update(x, z);
   };
-  return { group, parking, pieces, update };
+  return { group, parking, bays, pieces, update };
 }
 const ON = [new THREE.Color(9, 0.35, 0.12), new THREE.Color(9, 3.4, 0.2), new THREE.Color(0.25, 7.5, 2.6)];
 const OFF = [new THREE.Color(0.05, 0.008, 0.006), new THREE.Color(0.05, 0.026, 0.006), new THREE.Color(0.006, 0.04, 0.02)];

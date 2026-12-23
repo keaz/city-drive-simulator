@@ -1,6 +1,19 @@
 import { clamp } from '../core/rng.ts';
 import { CAR, type CarPhysics } from '../vehicle/physics.ts';
 
+export type Tune = 'count' | 'go' | 'gate' | 'drop' | 'coin' | 'win' | 'level' | 'fail';
+/** Short melodies: pitch in Hz, start and length in s. */
+const TUNES: Record<Tune, readonly (readonly [pitch: number, at: number, len: number])[]> = {
+  count: [[440, 0, 0.16]],
+  go: [[880, 0, 0.42]],
+  gate: [[1175, 0, 0.12], [1568, 0.06, 0.2]],
+  drop: [[784, 0, 0.14], [1047, 0.1, 0.3]],
+  coin: [[1568, 0, 0.07], [2093, 0.06, 0.24]],
+  win: [[523, 0, 0.16], [659, 0.12, 0.16], [784, 0.24, 0.16], [1047, 0.36, 0.5]],
+  level: [[523, 0, 0.14], [784, 0.12, 0.14], [659, 0.24, 0.14], [1047, 0.36, 0.2], [1319, 0.52, 0.7]],
+  fail: [[392, 0, 0.22], [311, 0.2, 0.45]],
+};
+
 /** All sound is made in code: engine, tyres, wind, city hum, bumps and horns. */
 export class Sound {
   private ctx: AudioContext | null = null;
@@ -139,6 +152,25 @@ export class Sound {
     g.gain.exponentialRampToValueAtTime(0.001, t + time);
     s.connect(f).connect(g).connect(this.master);
     s.start(t, Math.random() * 2, time + 0.05);
+  }
+
+  /** A few bell-like notes for what happens in a job. */
+  play(name: Tune): void {
+    const { ctx } = this;
+    if (!ctx) return;
+    for (const [pitch, at, len] of TUNES[name])
+      for (const [over, share] of [[1, 1], [2, 0.3], [3, 0.12]] as const) {
+        const t = ctx.currentTime + at;
+        const o = ctx.createOscillator();
+        o.frequency.value = pitch * over;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0, t);
+        g.gain.linearRampToValueAtTime(0.13 * share, t + 0.008);
+        g.gain.exponentialRampToValueAtTime(0.0004, t + len / (0.6 + 0.4 * over) + 0.06);
+        o.connect(g).connect(this.master);
+        o.start(t);
+        o.stop(t + len + 0.1);
+      }
   }
 
   /** Another driver's horn, quieter with distance and from the right side. */

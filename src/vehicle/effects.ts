@@ -53,7 +53,7 @@ export class TyreEffects {
         // Lit once per puff, by the light of the place it hangs in.
         `attribute vec2 aD; varying vec2 vD; varying float vR; varying vec3 vL; uniform float uSize; ${SKY}${FIELD}
           void main(){ vD = aD; vR = fract(position.x * 7.3) * 6.28; Ambient a = ambientAt(position + vec3(0.0, 0.6, 0.0));
-            vL = 0.62 * (ambientOn(a, vec3(0.0, 1.0, 0.0)) + uSunCol * 0.2 * smoothstep(-0.6, 0.6, position.y - sunHeight(position.xz)));
+            vL = 0.5 * (ambientOn(a, vec3(0.0, 1.0, 0.0)) + uSunCol * 0.2 * smoothstep(-0.6, 0.6, position.y - sunHeight(position.xz)));
             vec4 p = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * p; gl_PointSize = aD.y > 0.001 ? min(aD.x * uSize / -p.z, 420.0) : 0.0; }`,
         `varying vec2 vD; varying float vR; varying vec3 vL; uniform float uNight;
           float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
@@ -107,7 +107,7 @@ export class TyreEffects {
         this.due = 0;
         const q = this.puffs[this.at]!;
         this.puff.pos.set([x, 0.18 + w.ground, z], this.at * 3);
-        Object.assign(q, { vx: p.vx * 0.22 + (Math.random() - 0.5), vy: 0.5 + Math.random() * 0.5, vz: p.vz * 0.22 + (Math.random() - 0.5), age: 0, life: 0.9 + Math.random() * 0.9, a: 0.5 * Math.min(1, a * 2.2) });
+        Object.assign(q, { vx: p.vx * 0.22 + (Math.random() - 0.5), vy: 0.5 + Math.random() * 0.5, vz: p.vz * 0.22 + (Math.random() - 0.5), age: 0, life: 0.9 + Math.random() * 0.9, a: 0.3 * Math.min(1, a * 2.2) });
         this.at = (this.at + 1) % PUFFS;
       }
     });

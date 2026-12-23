@@ -3,7 +3,7 @@ import type { Plan } from '../core/bake.ts';
 import { lit, solid } from '../core/lit.ts';
 import type { ColliderMap } from './colliders.ts';
 import { GeoBuilder, inset, rectOutline } from './geometry.ts';
-import { CORNER, CROSSING, KERB_H, LANE_W, MEDIAN_HALF, STOP_LINE, type CityLayout, type Road } from './layout.ts';
+import { BAYS, CORNER, CROSSING, KERB_H, LANE_W, MEDIAN_HALF, STOP_LINE, type CityLayout, type Road } from './layout.ts';
 
 /** Colour, and slope with roughness. */
 export interface Photo {
@@ -285,9 +285,9 @@ function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
           float dash = clamp((1.5 - abs(mod(lon, 6.0) - 3.0)) / max(fo, 1e-3) + 0.5, 0.0, 1.0);
           paint = band(al, 0.0, 0.06, fa) * mix(dash, 1.0, smoothstep(20.0, 19.9, ends)) * body;
           // Parking bays.
-          float inBay = step(9.0, ends), bl = mod(ends - 9.0, 6.2);
-          paint = max(paint, band(al, 3.55, 0.05, fa) * inBay * step(abs(bl - 3.1), 2.9));
-          paint = max(paint, band(min(bl, 6.2 - bl), 0.0, 0.05, fo) * inBay * step(3.5, al) * step(0.36, edge));
+          float inBay = step(${n(BAYS.from)}, ends), bl = mod(ends - ${n(BAYS.from)}, ${n(BAYS.len)});
+          paint = max(paint, band(al, 3.55, 0.05, fa) * inBay * step(abs(bl - ${n(BAYS.len / 2)}), 2.9));
+          paint = max(paint, band(min(bl, ${n(BAYS.len)} - bl), 0.0, 0.05, fo) * inBay * step(3.5, al) * step(0.36, edge));
           yellow = band(edge, 0.52, 0.045, fa) * step(1.0, ends) * (1.0 - inBay);
         }
         // Stop lines, only on the side that drives towards the junction (left-hand traffic).

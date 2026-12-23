@@ -1,3 +1,4 @@
+import type { Jobs } from '../jobs/director.ts';
 import type { CityLayout } from '../world/layout.ts';
 import { CAR, type CarPhysics } from '../vehicle/physics.ts';
 
@@ -50,10 +51,10 @@ export class Hud {
     this.plan = this.drawPlan();
   }
 
-  toast(text: string): void {
+  toast(text: string, seconds = 1.7): void {
     this.toastBox.textContent = text;
     this.toastBox.classList.add('on');
-    this.hide = 1.7;
+    this.hide = seconds;
   }
 
   /** The street plan, drawn once. */
@@ -78,7 +79,7 @@ export class Hud {
     return c;
   }
 
-  update(dt: number, p: CarPhysics, cars: Iterable<{ x: number; z: number }>): void {
+  update(dt: number, p: CarPhysics, cars: Iterable<{ x: number; z: number }>, jobs: ReturnType<Jobs['marks']>): void {
     if (this.hide > 0 && (this.hide -= dt) <= 0) this.toastBox.classList.remove('on');
     const v = Math.round(p.speed * 3.6);
     if (v !== this.shownSpeed) {
@@ -108,6 +109,16 @@ export class Hud {
     g.translate(-p.x, -p.z);
     const b = this.layout.bounds;
     g.drawImage(this.plan, b.x0 - 100, b.z0 - 100, b.x1 - b.x0 + 200, b.z1 - b.z0 + 200);
+    if (jobs.way) {
+      const { points, from, colour } = jobs.way;
+      g.strokeStyle = colour;
+      g.lineWidth = 4.2;
+      g.lineJoin = g.lineCap = 'round';
+      g.beginPath();
+      g.moveTo(p.x, p.z);
+      for (const q of points) if (q.d > from + 4) g.lineTo(q.x, q.z);
+      g.stroke();
+    }
     g.fillStyle = '#e8edf2';
     for (const c of cars) {
       g.beginPath();
@@ -115,6 +126,26 @@ export class Hud {
       g.fill();
     }
     g.restore();
+    // Jobs. The one that is wanted stays at the edge of the map while it is too far away.
+    const [sin, cos] = [Math.sin(p.yaw + Math.PI), Math.cos(p.yaw + Math.PI)];
+    for (const m of jobs.marks) {
+      const [dx, dz] = [(m.x - p.x) * zoom, (m.z - p.z) * zoom];
+      let x = S / 2 + dx * cos - dz * sin;
+      let y = S * 0.62 + dx * sin + dz * cos;
+      const far = Math.hypot(x - S / 2, y - S / 2) / (S / 2 - 18);
+      if (far > 1) {
+        if (!m.pin) continue;
+        x = S / 2 + (x - S / 2) / far;
+        y = S / 2 + (y - S / 2) / far;
+      }
+      g.beginPath();
+      g.arc(x, y, m.pin ? 12 : 9, 0, 7);
+      g.lineWidth = m.done ? 5 : 4;
+      g.fillStyle = m.done ? '#1a2027' : m.colour;
+      g.strokeStyle = m.done ? m.colour : '#11151a';
+      g.fill();
+      g.stroke();
+    }
     g.setTransform(1, 0, 0, 1, S / 2, S * 0.62);
     g.fillStyle = '#ffb21a';
     g.strokeStyle = '#11151a';

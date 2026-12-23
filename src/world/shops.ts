@@ -44,9 +44,12 @@ const CLOTH: readonly (readonly [RGB, RGB])[] = [
   [[0.6, 0.57, 0.5], [0.6, 0.57, 0.5]],
 ];
 
+export type ShopKind = (typeof KINDS)[number];
 /** A place on the pavement in front of a shop. */
 export interface ShopSpot {
-  kind: (typeof KINDS)[number];
+  kind: ShopKind;
+  /** As written on its sign. */
+  name: string;
   x: number;
   z: number;
   /** Out of the shop. */
@@ -147,7 +150,7 @@ export class ShopBuilder {
           this.board([bx + tx * 0.027 * k, bz + tz * 0.027 * k], [-nx * k, -nz * k], [tx * k, tz * k], yy, s, 0.54, 3.1, row, look.board, look.ink);
       }
       const [px, pz] = at(u0 + U / 2, 0);
-      this.spots.push({ kind: KINDS[kind]!, x: px, z: pz, nx, nz, width: U });
+      this.spots.push({ kind: KINDS[kind]!, name: NAMES.flat()[row]![0], x: px, z: pz, nx, nz, width: U });
     }
   }
 
