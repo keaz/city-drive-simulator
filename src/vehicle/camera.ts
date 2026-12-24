@@ -1,9 +1,17 @@
 import * as THREE from 'three';
 import { clamp, damp } from '../core/rng.ts';
 import type { CarPhysics } from './physics.ts';
+import type { Vehicle } from './vehicles.ts';
 
 export type View = 'chase' | 'far' | 'bonnet' | 'cockpit';
 const VIEWS: readonly View[] = ['chase', 'far', 'bonnet', 'cockpit'];
+/** A camera that follows: how far behind and above, and the point it looks at, ahead and above. */
+interface Follow {
+  back: number;
+  up: number;
+  ahead: number;
+  look: number;
+}
 
 /** Follows the car like a camera car would: lags in turns, widens at speed, never jumps. */
 export class CarCamera {
@@ -16,7 +24,18 @@ export class CarCamera {
   private dist = 5.6;
   private drag = { x: 0, y: 0, at: -10 };
   private angle = 0.35;
+  /** The way round, 1 or -1, and how fast at the moment. */
+  private way = 1;
+  private turn = 0.11;
   private round = 6.1;
+  /** Another vehicle or another place: the circle has to start where nothing is in the way. */
+  private moved = true;
+  // All of these depend on the size of the vehicle.
+  private chase: Follow = { back: 5.5, up: 1.72, ahead: 2.6, look: 1.02 };
+  private far: Follow = { back: 8.6, up: 2.75, ahead: 3.4, look: 0.95 };
+  private circle = { along: 6.1, beside: 6.1, up: 1.15, look: 0.62, mid: 0, near: 2.8, fov: 42 };
+  private front: readonly [number, number] = [1.03, 1.5];
+  private inside = true;
   private shake = 0;
   private readonly look = new THREE.Vector3();
   private readonly at = new THREE.Vector3();
@@ -26,6 +45,8 @@ export class CarCamera {
   private high = 0;
   /** Is this point inside a building? Used to keep the camera out of walls. */
   blocked: (x: number, z: number) => boolean = () => false;
+  /** Is anything in the street too near to this point for the camera to be there? */
+  touches: (x: number, z: number) => boolean = () => false;
 
   constructor(camera: THREE.PerspectiveCamera, canvas: HTMLElement) {
     this.camera = camera;
@@ -42,8 +63,31 @@ export class CarCamera {
   }
 
   next(): View {
-    this.view = VIEWS[(VIEWS.indexOf(this.view) + 1) % VIEWS.length]!;
+    const views = this.inside ? VIEWS : VIEWS.slice(0, -1);
+    this.view = views[(views.indexOf(this.view) + 1) % views.length]!;
     return this.view;
+  }
+
+  /** Steps back and up for longer and taller vehicles. */
+  fit(v: Vehicle): void {
+    const { half, long, mid } = v.spec.shape;
+    const longer = long - 2.17;
+    const taller = v.height - 1.2;
+    const back = long - mid + 3.43 + taller * 1.7;
+    const ahead = 2.6 + longer * 0.8;
+    this.chase = { back, up: 1.72 + taller * 1.8, ahead, look: 1.02 + taller * 0.35 };
+    this.far = { back: back + 3.1, up: 2.75 + taller * 2.4, ahead: ahead + 0.8, look: 0.95 + taller * 0.35 };
+    this.circle = { along: long + 3.93, beside: half + 5.05 + longer * 1.6, up: 1.15 + taller * 0.8, look: 0.62 + taller * 0.42, mid: longer ? mid : 0, near: half + 1.75, fov: 42 + longer * 3 };
+    this.front = v.front;
+    // Only the sports car is worth a look inside.
+    this.inside = v.id === 'sports';
+    if (!this.inside && this.view === 'cockpit') this.view = 'bonnet';
+    this.dist = (this.view === 'far' ? this.far : this.chase).back;
+    this.moved = true;
+  }
+  /** Room the camera needs round the vehicle, m. */
+  get room(): number {
+    return Math.max(this.circle.along, this.circle.beside) + 2.9;
   }
 
   snap(p: CarPhysics): void {
@@ -55,7 +99,53 @@ export class CarCamera {
   /** The circle round the car starts at its front. */
   face(p: CarPhysics): void {
     this.angle = p.yaw + 0.7;
-    this.round = 6.1;
+    this.round = this.circle.along;
+    this.moved = true;
+  }
+  /** Where the circle is at this angle: its middle, and how far from there the camera is. */
+  private spot(p: CarPhysics, angle: number): { x: number; z: number; r: number } {
+    const o = this.circle;
+    const [sx, cz] = [Math.sin(angle), Math.cos(angle)];
+    const [x, z] = [p.x + Math.sin(p.yaw) * o.mid, p.z + Math.cos(p.yaw) * o.mid];
+    const turned = angle - p.yaw;
+    let free = 1 / Math.hypot(Math.cos(turned) / o.along, Math.sin(turned) / o.beside);
+    for (let r = 3; r <= free + 0.6; r += 0.4)
+      if (this.blocked(x + sx * r, z + cz * r)) {
+        free = Math.max(o.near, r - 0.8);
+        break;
+      }
+    return { x, z, r: free };
+  }
+  private free(p: CarPhysics, angle: number): boolean {
+    const { x, z, r } = this.spot(p, angle);
+    return !this.touches(x + Math.sin(angle) * r, z + Math.cos(angle) * r);
+  }
+  /** Starts near the present angle, on a part of the circle that is free for a good while. */
+  private start(p: CarPhysics): void {
+    const n = 72;
+    const step = (Math.PI * 2) / n;
+    const open = Array.from({ length: n }, (_, i) => this.free(p, this.angle + i * step));
+    const reach = (i: number, way: number): number => {
+      let k = 0;
+      while (k < 12 && open[(i + way * (k + 1) + n) % n]) k++;
+      return k;
+    };
+    let [best, at] = [-Infinity, 0];
+    open.forEach((ok, i) => {
+      const score = reach(i, 1) + reach(i, -1) - Math.min(i, n - i) * 0.8;
+      if (ok && score > best) [best, at] = [score, i];
+    });
+    this.angle += at * step;
+    this.round = this.spot(p, this.angle).r;
+  }
+  /** Goes on along the circle, and back again where a tree or a lamp is in the way. */
+  private circleOn(dt: number, p: CarPhysics): void {
+    if (this.moved) this.start(p);
+    this.moved = false;
+    if (!this.free(p, this.angle + this.way * 0.13)) this.way = this.free(p, this.angle - this.way * 0.13) ? -this.way : 0;
+    else if (!this.way) this.way = 1;
+    this.turn += (this.way * 0.11 - this.turn) * damp(2.5, dt);
+    this.angle += dt * this.turn;
   }
 
   /** Moves the camera to its place for parking: behind and above, in line with the bay, whichever way the car points. */
@@ -88,24 +178,19 @@ export class CarCamera {
     let fov = 52;
 
     if (this.orbit) {
-      this.angle += dt * 0.11;
-      const [sx, cz] = [Math.sin(this.angle), Math.cos(this.angle)];
-      let free = 6.1;
-      for (let r = 3; r <= 6.7; r += 0.4)
-        if (this.blocked(p.x + sx * r, p.z + cz * r)) {
-          free = Math.max(2.8, r - 0.8);
-          break;
-        }
-      this.round += (free - this.round) * damp(4, dt);
-      const h = 1.15 + 0.55 * Math.sin(this.angle * 0.7);
-      cam.position.set(p.x + sx * this.round, h, p.z + cz * this.round);
+      const o = this.circle;
+      this.circleOn(dt, p);
+      const { x, z, r } = this.spot(p, this.angle);
+      this.round += (r - this.round) * damp(4, dt);
+      const h = o.up + 0.55 * Math.sin(this.angle * 0.7);
+      cam.position.set(x + Math.sin(this.angle) * this.round, h, z + Math.cos(this.angle) * this.round);
       cam.up.set(0, 1, 0);
-      cam.lookAt(p.x, 0.62, p.z);
-      fov = 42;
+      cam.lookAt(x, o.look, z);
+      fov = o.fov;
     } else if (this.view === 'bonnet' || this.view === 'cockpit') {
       body.updateWorldMatrix(true, false);
       const inside = this.view === 'cockpit';
-      const at = inside ? new THREE.Vector3(0, 0.98, 0.3) : new THREE.Vector3(0, 1.03, 1.5);
+      const at = inside ? new THREE.Vector3(0, 0.98, 0.3) : new THREE.Vector3(0, ...this.front);
       cam.position.copy(at.applyMatrix4(body.matrixWorld));
       const q = body.getWorldQuaternion(new THREE.Quaternion());
       const turnIn = inside ? clamp(p.steer * 0.35, -0.2, 0.2) : 0;
@@ -125,8 +210,8 @@ export class CarCamera {
         this.drag.y *= Math.exp(-dt * 2.4);
       }
       this.lag += (clamp(p.accelLong * 0.055, -0.45, 0.6) - this.lag) * damp(3, dt);
-      const far = this.view === 'far';
-      const want = (far ? 8.6 : 5.5) + this.lag + clamp(v * 0.012, 0, 0.7);
+      const to = this.view === 'far' ? this.far : this.chase;
+      const want = to.back + this.lag + clamp(v * 0.012, 0, 0.7);
       const a = this.yaw + (back ? Math.PI : 0) - this.drag.x;
       const sx = Math.sin(a);
       const cz = Math.cos(a);
@@ -138,10 +223,9 @@ export class CarCamera {
           break;
         }
       this.dist += (free - this.dist) * damp(free < this.dist ? 14 : 3.5, dt);
-      const h = (far ? 2.75 : 1.72) + this.drag.y * 5 + p.heave * 0.4;
+      const h = to.up + this.drag.y * 5 + p.heave * 0.4;
       cam.position.set(p.x - sx * this.dist + wob(1.1) * 0.3, h + wob(1.3) * 0.25, p.z - cz * this.dist);
-      const ahead = far ? 3.4 : 2.6;
-      this.look.set(p.x + sx * ahead, (far ? 0.95 : 1.02) + p.heave * 0.5, p.z + cz * ahead);
+      this.look.set(p.x + sx * to.ahead, to.look + p.heave * 0.5, p.z + cz * to.ahead);
       this.above(dt, p, back);
       cam.up.set(0, 1, 0);
       cam.lookAt(this.look);

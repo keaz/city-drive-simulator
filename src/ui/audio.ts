@@ -1,5 +1,6 @@
 import { clamp } from '../core/rng.ts';
-import { CAR, type CarPhysics } from '../vehicle/physics.ts';
+import type { CarPhysics } from '../vehicle/physics.ts';
+import { type Vehicle, VEHICLES } from '../vehicle/vehicles.ts';
 
 export type Tune = 'count' | 'go' | 'gate' | 'drop' | 'coin' | 'win' | 'level' | 'fail';
 /** Short melodies: pitch in Hz, start and length in s. */
@@ -14,11 +15,29 @@ const TUNES: Record<Tune, readonly (readonly [pitch: number, at: number, len: nu
   fail: [[392, 0, 0.22], [311, 0.2, 0.45]],
 };
 
-/** All sound is made in code: engine, tyres, wind, city hum, bumps and horns. */
+/** Pitch of a siren at a time, Hz: a fast wail, two tones in turn, or a slow, deep howl. */
+type Siren = NonNullable<Vehicle['siren']>['sound'];
+export function sirenPitch(kind: Siren, time: number): number {
+  if (kind === 'ambulance') return time % 1.1 < 0.55 ? 440 : 587;
+  const [low, high, up, down] = kind === 'police' ? ([620, 1420, 1.3, 2.1] as const) : ([330, 860, 2.4, 3.2] as const);
+  const t = time % (up + down);
+  const k = t < up ? Math.sin((t / up) * (Math.PI / 2)) : Math.pow(1 - (t - up) / down, 1.4);
+  return low * Math.pow(high / low, k);
+}
+
+/** All sound is made in code: engine, tyres, wind, city hum, bumps, horns and sirens. */
 export class Sound {
   private ctx: AudioContext | null = null;
   private master!: GainNode;
   private engine: { load: AudioBufferSourceNode; coast: AudioBufferSourceNode; gLoad: GainNode; gCoast: GainNode; tone: BiquadFilterNode } | null = null;
+  private vehicle: Vehicle = VEHICLES[0]!;
+  private tone!: BiquadFilterNode;
+  private horns: OscillatorNode[] = [];
+  private siren!: { osc: OscillatorNode; gain: GainNode };
+  private turbo!: { osc: OscillatorNode; gain: GainNode };
+  private beep!: GainNode;
+  /** It has been driving since the last stop, so its air brakes hiss at the next one. */
+  private rolled = false;
   private skid!: GainNode;
   private skidTone!: BiquadFilterNode;
   private wind!: GainNode;
@@ -67,40 +86,64 @@ export class Sound {
     const [hum] = hiss('lowpass', 260, 0.3);
     hum.gain.value = 0.05;
 
-    const tone = ctx.createBiquadFilter();
-    tone.type = 'lowpass';
-    tone.frequency.value = 900;
-    tone.Q.value = 0.8;
+    this.tone = ctx.createBiquadFilter();
+    this.tone.type = 'lowpass';
+    this.tone.frequency.value = 900;
+    this.tone.Q.value = 0.8;
     const out = ctx.createGain();
     out.gain.value = 0.5;
-    tone.connect(out).connect(this.master);
+    this.tone.connect(out).connect(this.master);
+
+    /** A steady tone through a filter, silent until its gain goes up. */
+    const steady = (type: OscillatorType, freq: number, filter: BiquadFilterType, at: number, to: AudioNode): OscillatorNode => {
+      const o = ctx.createOscillator();
+      o.type = type;
+      o.frequency.value = freq;
+      const f = ctx.createBiquadFilter();
+      f.type = filter;
+      f.frequency.value = at;
+      o.connect(f).connect(to);
+      o.start();
+      return o;
+    };
+    const silent = (): GainNode => {
+      const g = ctx.createGain();
+      g.gain.value = 0;
+      g.connect(this.master);
+      return g;
+    };
+    this.hornGain = silent();
+    this.horns = [415, 523].map((f) => steady('sawtooth', f, 'lowpass', 2200, this.hornGain));
+    const [siren, turbo] = [silent(), silent()];
+    this.siren = { gain: siren, osc: steady('sawtooth', 600, 'lowpass', 2600, siren) };
+    this.turbo = { gain: turbo, osc: steady('sine', 3000, 'lowpass', 12000, turbo) };
+    this.beep = silent();
+    steady('square', 1180, 'lowpass', 2400, this.beep);
+    this.fit(this.vehicle);
+  }
+
+  /** Engine, horn and siren of another vehicle. */
+  fit(v: Vehicle): void {
+    this.vehicle = v;
+    const { ctx } = this;
+    if (!ctx) return;
+    this.engine?.load.stop();
+    this.engine?.coast.stop();
     const voice = (load: boolean): [AudioBufferSourceNode, GainNode] => {
       const s = ctx.createBufferSource();
-      s.buffer = engineLoop(ctx, load);
+      s.buffer = v.voice.diesel >= 0.5 ? dieselLoop(ctx, load, v.voice.diesel) : engineLoop(ctx, load);
       s.loop = true;
       const g = ctx.createGain();
       g.gain.value = 0;
-      s.connect(g).connect(tone);
+      s.connect(g).connect(this.tone);
       s.start();
       return [s, g];
     };
     const [load, gLoad] = voice(true);
     const [coast, gCoast] = voice(false);
-    this.engine = { load, coast, gLoad, gCoast, tone };
-
-    this.hornGain = ctx.createGain();
-    this.hornGain.gain.value = 0;
-    this.hornGain.connect(this.master);
-    for (const f of [415, 523]) {
-      const o = ctx.createOscillator();
-      o.type = 'sawtooth';
-      o.frequency.value = f;
-      const l = ctx.createBiquadFilter();
-      l.type = 'lowpass';
-      l.frequency.value = 2200;
-      o.connect(l).connect(this.hornGain);
-      o.start();
-    }
+    this.engine = { load, coast, gLoad, gCoast, tone: this.tone };
+    this.horns.forEach((o, i) => (o.frequency.value = v.voice.horn[i]!));
+    this.rolled = false;
   }
 
   setMuted(m: boolean): void {
@@ -111,26 +154,40 @@ export class Sound {
     if (this.ctx) void (p ? this.ctx.suspend() : this.ctx.resume());
   }
 
-  update(p: CarPhysics, horn: boolean, inside: boolean): void {
+  update(p: CarPhysics, on: { horn: boolean; siren: boolean; inside: boolean }): void {
     const e = this.engine;
     if (!this.ctx || !e) return;
     const t = this.ctx.currentTime;
     const set = (a: AudioParam, v: number, k = 0.04): void => void a.setTargetAtTime(v, t, k);
-    const r = p.rpm / CAR.redline;
-    const rate = p.rpm / LOOP_RPM;
+    const { voice, siren } = this.vehicle;
+    const r = p.rpm / p.spec.redline;
+    const diesel = voice.diesel >= 0.5 ? voice.diesel : 0;
+    const rate = r * (diesel ? 1 + 2 * voice.pitch : 2.467 * voice.pitch);
     set(e.load.playbackRate, rate, 0.025);
     set(e.coast.playbackRate, rate, 0.025);
     set(e.gLoad.gain, (0.12 + 0.88 * p.throttle) * (0.35 + 0.65 * r));
-    set(e.gCoast.gain, (1 - 0.75 * p.throttle) * (0.3 + 0.35 * r));
-    set(e.tone.frequency, (380 + 900 * r + 4200 * p.throttle * (0.25 + r)) * (inside ? 0.6 : 1));
+    set(e.gCoast.gain, (1 - 0.75 * p.throttle) * (0.3 + 0.35 * r + 0.25 * diesel));
+    set(e.tone.frequency, (diesel ? 1100 + 700 * r + 2300 * p.throttle : 380 + 900 * r + 4200 * p.throttle * (0.25 + r)) * (on.inside ? 0.6 : 1));
+    set(this.turbo.osc.frequency, 1800 + 4600 * r * (0.5 + 0.5 * p.throttle), 0.25);
+    set(this.turbo.gain.gain, 0.012 * diesel * p.throttle * r, 0.2);
     const v = p.speed;
+    // Heavy vehicles: the brakes let off their air at a stop, and a beeper warns when they back up.
+    const heavy = p.spec.mass > 4000;
+    if (v > 4) this.rolled = true;
+    else if (v < 0.15 && this.rolled) {
+      this.rolled = false;
+      if (heavy) this.burst(0.5, 3600, 0.16, 'highpass');
+    }
+    set(this.beep.gain, heavy && p.gear < 0 && v > 0.1 && t % 1 < 0.5 ? 0.02 : 0, 0.008);
+    if (siren && on.siren) set(this.siren.osc.frequency, sirenPitch(siren.sound, t), 0.012);
+    set(this.siren.gain.gain, siren && on.siren ? 0.09 : 0, 0.05);
     const s = p.slide;
     set(this.skid.gain, clamp(s * 0.75, 0, 0.6) * clamp(v / 6, 0, 1), 0.05);
     set(this.skidTone.frequency, 780 + 260 * clamp(v / 30, 0, 1) + 160 * s, 0.08);
     set(this.wind.gain, Math.pow(clamp(v / 60, 0, 1), 1.6) * 0.5);
     set(this.windTone.frequency, 350 + v * 14);
     set(this.rumble.gain, clamp(v / 35, 0, 1) * 0.5);
-    set(this.hornGain.gain, horn ? 0.11 : 0, 0.012);
+    set(this.hornGain.gain, on.horn ? 0.11 : 0, 0.012);
   }
 
   crash(speed: number): void {
@@ -199,35 +256,45 @@ export class Sound {
   }
 }
 
-const LOOP_RPM = 3000;
-
-/** One second of a six-cylinder engine at 3000 rpm: a pulse for every firing, no two the same. */
-function engineLoop(ctx: AudioContext, load: boolean): AudioBuffer {
+/** Adds up the sounds of all firings to one second that can be played in a loop. */
+function loop(ctx: AudioContext, fires: number, len: number, hard: number, pulse: (t: number, i: number) => number): AudioBuffer {
   const sr = ctx.sampleRate;
-  const fires = 150; // 3 per turn, 50 turns
-  const N = sr;
-  const b = ctx.createBuffer(1, N, sr);
+  const b = ctx.createBuffer(1, sr, sr);
   const d = b.getChannelData(0);
   const cyl = [1, 0.86, 0.95, 0.9, 1.02, 0.82];
   for (let i = 0; i < fires; i++) {
-    const at = Math.round((i / fires) * N + (Math.random() - 0.5) * sr * 0.00012);
+    const at = Math.round((i / fires) * sr + (Math.random() - 0.5) * sr * 0.00012);
     const a = cyl[i % 6]! * (0.92 + Math.random() * 0.16);
-    const len = Math.round(sr * 0.03);
-    for (let k = 0; k < len; k++) {
-      const t = k / sr;
-      const bang = Math.exp(-t * 260) * Math.sin(2 * Math.PI * 150 * t) * 1.3;
-      const pipe = Math.exp(-t * 120) * Math.sin(2 * Math.PI * 75 * t + 0.4) * 0.8;
-      const ring = load ? Math.exp(-t * 330) * (Math.sin(2 * Math.PI * 610 * t) * 0.5 + Math.sin(2 * Math.PI * 1240 * t) * 0.28) : 0;
-      const hiss = Math.exp(-t * 420) * (Math.random() * 2 - 1) * (load ? 0.4 : 0.14);
-      const j = (((at + k) % N) + N) % N;
-      d[j] = d[j]! + a * (bang + pipe + ring + hiss);
+    for (let k = 0; k < sr * len; k++) {
+      const j = (((at + k) % sr) + sr) % sr;
+      d[j] = d[j]! + a * pulse(k / sr, i);
     }
   }
   let peak = 0;
-  for (let i = 0; i < N; i++) {
-    d[i] = Math.tanh(d[i]! * (load ? 1.1 : 0.7));
+  for (let i = 0; i < sr; i++) {
+    d[i] = Math.tanh(d[i]! * hard);
     peak = Math.max(peak, Math.abs(d[i]!));
   }
-  for (let i = 0; i < N; i++) d[i] = d[i]! / peak;
+  for (let i = 0; i < sr; i++) d[i] = d[i]! / peak;
   return b;
+}
+const wave = (t: number, freq: number, fade: number, turn = 0): number => Math.exp(-t * fade) * Math.sin(2 * Math.PI * freq * t + turn);
+
+/** One second of a six-cylinder engine at 3000 rpm: a pulse for every firing, no two the same. */
+function engineLoop(ctx: AudioContext, load: boolean): AudioBuffer {
+  return loop(ctx, 150, 0.03, load ? 1.1 : 0.7, (t) => {
+    const ring = load ? wave(t, 610, 330) * 0.5 + wave(t, 1240, 330) * 0.28 : 0;
+    const hiss = Math.exp(-t * 420) * (Math.random() * 2 - 1) * (load ? 0.4 : 0.14);
+    return wave(t, 150, 260) * 1.3 + wave(t, 75, 120, 0.4) * 0.8 + ring + hiss;
+  });
+}
+
+/** The same for a diesel at 1300 rpm: deeper, and every firing knocks, each one a bit differently. */
+function dieselLoop(ctx: AudioContext, load: boolean, rattle: number): AudioBuffer {
+  const knocks = Array.from({ length: 65 }, () => rattle * (0.35 + Math.random() * 0.65));
+  return loop(ctx, 65, 0.06, load ? 1.2 : 0.9, (t, i) => {
+    const knock = (wave(t, 1900, 700) * 0.55 + wave(t, 3300, 1000) * 0.4) * knocks[i]!;
+    const hiss = Math.exp(-t * 170) * (Math.random() * 2 - 1) * (load ? 0.3 : 0.1);
+    return wave(t, 78, 85) * 1.2 + wave(t, 39, 50, 0.5) * 0.7 + (load ? wave(t, 310, 190) * 0.45 : 0) + knock + hiss;
+  });
 }

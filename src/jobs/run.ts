@@ -1,5 +1,5 @@
 import { clamp } from '../core/rng.ts';
-import { boxPoints } from '../world/colliders.ts';
+import { outline, type Shape } from '../world/colliders.ts';
 import { BAYS } from '../world/layout.ts';
 import type { Job } from './plan.ts';
 
@@ -11,6 +11,7 @@ export interface Body {
   speed: number;
   forwardSpeed: number;
   slideAngle: number;
+  spec: { shape: Shape };
 }
 /** Things that happen during a job, for sounds and signs. */
 export type Note = 'gate' | 'drop' | 'hurt' | 'chain' | 'lost' | 'end';
@@ -27,9 +28,10 @@ export interface Result {
   text: string;
 }
 
-/** Radius of a ring in which the car must stop, m. */
-export const RING = 3;
-export const inRing = (me: Body, at: { x: number; z: number }): boolean => Math.hypot(me.x - at.x, me.z - at.z) < RING;
+/** How much longer the vehicle is than the sports car, at each end, m. */
+const longer = (me: Body): number => Math.max(0, me.spec.shape.long - 2.17);
+/** The vehicle must stop with its middle this close to the ring. Long ones have more room. */
+export const inRing = (me: Body, at: { x: number; z: number }): boolean => Math.hypot(me.x - at.x, me.z - at.z) < 3 + longer(me) * 0.5;
 const STILL = 0.8;
 
 /** Points in a slide: angle, speed and time. Each change of side in one chain multiplies them once more. */
@@ -179,14 +181,15 @@ export class Run {
   }
 }
 
-/** All four corners of the car in the bay, a hand's breadth over the line at most, and straight. */
+/** All four corners in the bay, a hand's breadth over the line at most (a bit more for vans), and straight. */
 export function inBay(me: Body, bay: { x: number; z: number; yaw: number }): boolean {
   if (Math.abs(Math.sin(me.yaw - bay.yaw)) > 0.2) return false;
   const s = Math.sin(bay.yaw);
   const c = Math.cos(bay.yaw);
-  return boxPoints(me.x, me.z, me.yaw, 0.95, 2.15).every(([x, z]) => {
+  const room = BAYS.len / 2 + 0.05 + longer(me) * 0.5;
+  return outline(me, me.spec.shape, -0.05).every(([x, z]) => {
     const along = (x - bay.x) * s + (z - bay.z) * c;
     const beside = (x - bay.x) * c - (z - bay.z) * s;
-    return Math.abs(along) < BAYS.len / 2 + 0.05 && Math.abs(beside) < BAYS.wide / 2 + 0.25;
+    return Math.abs(along) < room && Math.abs(beside) < BAYS.wide / 2 + 0.3;
   });
 }

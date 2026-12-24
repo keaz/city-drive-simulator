@@ -92,13 +92,16 @@ export class JobPanel {
     this.shown = '';
   }
 
-  /** Card of a job whose ring is near. `fill` grows from 0 to 1 while the car stands in the ring. */
-  offer(job: Job, best: Best | null, inside: boolean, fill: number): void {
-    const got = best?.stars ?? 0;
+  /** Card of a job whose ring is near, with the stars won so far and the best result. `fill` grows from 0 to 1 while the car stands in the ring. */
+  offer(job: Job, got: number, best: Best | null, inside: boolean, fill: number): void {
+    const head = `<header>${badge(job.kind)}<h2>${job.name}</h2><span class="pay">${coin}${thousands(job.pay)}</span></header><p>${job.text}</p>`;
+    if (!job.fits) {
+      this.open(`offer ${job.key}`, head);
+      return;
+    }
     this.open(
-      `offer ${job.id}`,
-      `<header>${badge(job.kind)}<h2>${job.name}</h2><span class="pay">${coin}${thousands(job.pay)}</span></header>
-       <p>${job.text}</p>
+      `offer ${job.key}`,
+      `${head}
        <ul>${job.goals.map((g, i) => `<li>${stars(i < got ? 1 : 0, 1)}${g}</li>`).join('')}</ul>
        ${best ? `<p class="best">Best so far: ${said(job, best.best)}</p>` : ''}
        <div class="stop"><i></i><span></span></div>`,

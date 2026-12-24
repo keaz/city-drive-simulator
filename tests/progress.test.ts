@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Job } from '../src/jobs/plan.ts';
-import { Progress, type Store } from '../src/jobs/progress.ts';
+import { Progress, type Store, vehicleItem } from '../src/jobs/progress.ts';
 import type { Result } from '../src/jobs/run.ts';
 
 const memory = (start?: string): Store & { text: string | null } => ({
@@ -13,7 +13,7 @@ const memory = (start?: string): Store & { text: string | null } => ({
     this.text = value;
   },
 });
-const job = (id: string, kind = 'race'): Job => ({ id, kind, level: 1, pay: 200 }) as Job;
+const job = (id: string, kind = 'race'): Job => ({ id, key: id, kind, level: 1, pay: 200 }) as Job;
 const won = (stars: number, value: number, share = 1): Result => ({ ok: true, goals: [true, stars > 1, stars > 2], stars, value, share, text: '' });
 
 test('new stars pay in full, repeats a third, and a better time is a record', () => {
@@ -57,4 +57,28 @@ test('broken data starts a new game instead of an error', () => {
   const p = new Progress({ getItem: () => assert.fail('no storage'), setItem: () => assert.fail('no storage') });
   p.earn(5);
   assert.equal(p.coins, 5);
+});
+
+test('vehicles are bought, chosen and saved, and stars count whichever vehicle won them', () => {
+  const store = memory();
+  const p = new Progress(store);
+  assert.equal(p.vehicle, 'sports');
+  p.earn(900);
+  assert.ok(!p.buy(vehicleItem('fire'), 2000), 'too expensive');
+  assert.ok(p.buy(vehicleItem('taxi'), 500));
+  p.setVehicle('taxi');
+  assert.equal(p.coins, 400);
+
+  const race = job('race-1');
+  p.finish(race, won(3, 41));
+  const again = p.finish({ ...race, key: 'race-1@taxi' }, won(2, 60));
+  assert.equal(again.stars, 0, 'the same stars are not won twice');
+  assert.equal(p.starsOf('race-1'), 3);
+  assert.equal(p.best('race-1')?.best, 41);
+  assert.equal(p.best('race-1@taxi')?.best, 60, 'every vehicle has its own best time');
+
+  const later = new Progress(memory(store.text!));
+  assert.equal(later.vehicle, 'taxi');
+  assert.ok(later.owns(vehicleItem('taxi')) && !later.owns(vehicleItem('bus')));
+  assert.equal(later.stars, 3);
 });

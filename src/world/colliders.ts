@@ -42,6 +42,14 @@ export class ColliderMap {
     return false;
   }
 
+  /** Does this outline touch anything solid? */
+  touches(me: readonly P2[]): boolean {
+    const [ax, az] = me[0]!;
+    const [bx, bz] = me[2]!;
+    const near = this.near((ax + bx) / 2, (az + bz) / 2, Math.hypot(ax - bx, az - bz) / 2);
+    return [...near].some((c) => (c.kind === 'poly' ? overlap(me, c.points) : overlapPost(me, c.x, c.z, c.r)));
+  }
+
   near(x: number, z: number, r: number): Set<Collider> {
     const out = new Set<Collider>();
     for (let i = Math.floor((x - r) / CELL); i <= Math.floor((x + r) / CELL); i++)
@@ -57,6 +65,17 @@ export function boxPoints(x: number, z: number, yaw: number, hw: number, hl: num
   const c = Math.cos(yaw);
   const p = (a: number, b: number): P2 => [x + a * c + b * s, z - a * s + b * c];
   return [p(-hw, hl), p(hw, hl), p(hw, -hl), p(-hw, -hl)];
+}
+
+/** A vehicle seen from above: half its width and length, and its middle ahead of the centre of mass. */
+export interface Shape {
+  half: number;
+  long: number;
+  mid: number;
+}
+/** The corners of a vehicle, `more` metres larger on every side. */
+export function outline(at: { x: number; z: number; yaw: number }, s: Shape, more = 0): P2[] {
+  return boxPoints(at.x + Math.sin(at.yaw) * s.mid, at.z + Math.cos(at.yaw) * s.mid, at.yaw, s.half + more, s.long + more);
 }
 
 /** Overlap of two convex shapes. The normal points from `b` towards `a`. */

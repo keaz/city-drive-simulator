@@ -4,8 +4,9 @@ import { planJobs, type Job, type Parking } from '../src/jobs/plan.ts';
 import { Net, spot, type Spot, type Track, turn } from '../src/jobs/route.ts';
 import { Run } from '../src/jobs/run.ts';
 import { CarPhysics } from '../src/vehicle/physics.ts';
+import { type Vehicle, VEHICLES } from '../src/vehicle/vehicles.ts';
 import { buildBuildings } from '../src/world/buildings.ts';
-import { boxPoints, ColliderMap, overlap } from '../src/world/colliders.ts';
+import { boxPoints, ColliderMap, outline, overlap } from '../src/world/colliders.ts';
 import { buildStreet, type Street } from '../src/world/furniture.ts';
 import type { Piece } from '../src/world/lanes.ts';
 import { BAYS, buildLayout } from '../src/world/layout.ts';
@@ -32,8 +33,8 @@ export async function city(): Promise<{ net: Net; street: Street; colliders: Col
 }
 
 /** A simple driver: follows the line, slows down for corners and stops where the job wants it. Returns the finished run. */
-export function drive(net: Net, job: Job, o: { top: number; left: number; right: number; brake: number }): Run {
-  const car = new CarPhysics();
+export function drive(net: Net, job: Job, o: { top: number; left: number; right: number; brake: number }, v: Vehicle = VEHICLES[0]!): Run {
+  const car = new CarPhysics(v.spec);
   car.reset(job.start.x, job.start.z, job.start.yaw);
   const run = new Run(job);
   const legs: { track: Track; corners: { d: number; v: number }[] }[] = [];
@@ -76,8 +77,8 @@ export function drive(net: Net, job: Job, o: { top: number; left: number; right:
 }
 
 /** Parks like a driving teacher: past the bay and then backwards along an S, or forwards when the bay before it is free. */
-export function park(j: Parking, others: readonly { x: number; z: number; yaw: number }[]): Run {
-  const car = new CarPhysics();
+export function park(j: Parking, others: readonly { x: number; z: number; yaw: number }[], vehicle: Vehicle = VEHICLES[0]!): Run {
+  const car = new CarPhysics(vehicle.spec);
   car.reset(j.start.x, j.start.z, j.start.yaw);
   const run = new Run(j);
   const s = Math.sin(j.bay.yaw);
@@ -86,9 +87,11 @@ export function park(j: Parking, others: readonly { x: number; z: number; yaw: n
   const near = others.map((o) => ({ at: local(o.x, o.z), box: boxPoints(o.x, o.z, o.yaw, 0.92, 2.3) })).filter(({ at: [u, v] }) => Math.abs(u) < 40 && Math.abs(v) < 9);
   const back = near.some(({ at: [u, v] }) => Math.abs(Math.abs(u) - BAYS.len) < 1 && Math.abs(v) < 1);
   const lane = local(j.start.x, j.start.z)[1];
-  const long = back ? 7.4 : 11;
-  const end = back ? 0.5 : 0;
-  const rear = 1.44;
+  const { front, rear, lock, shape } = vehicle.spec;
+  // The S is as short as the steering allows.
+  const long = back ? Math.PI * Math.sqrt((Math.abs(lane) / 2 / Math.tan(lock)) * (front + rear) * 0.9) : 11;
+  // Where the centre of mass has to be, so that the middle of the vehicle is in the middle of the bay, or a little behind it.
+  const end = shape.mid + (back ? 0.4 + (shape.long - 2.17) * 0.15 : -0.1);
   /** Sideways place of the rear axle on the S, by how far it is from its end. */
   const line = (u: number): number => (lane * (1 - Math.cos(Math.PI * Math.min(1, Math.max(0, u / long))))) / 2;
   let reverse = false;
@@ -97,13 +100,13 @@ export function park(j: Parking, others: readonly { x: number; z: number; yaw: n
     if (back && !reverse && u > long - rear - 0.1 && car.speed < 0.3) reverse = true;
     // Aim at a point of the S a little further on and steer along the circle through it.
     const way = reverse ? -1 : 1;
-    const from = back ? u + rear + end : -(u + rear);
+    const from = back ? u + rear + end : -(u + rear + end);
     const ahead = 1 + car.speed * 0.2;
     const goal = back && !reverse ? lane : line(from - ahead);
     const to = [way * ahead, goal - v];
     const turn = car.yaw - j.bay.yaw;
     const side = to[1]! * Math.cos(turn) - to[0]! * Math.sin(turn);
-    const steer = Math.max(-1, Math.min(1, Math.atan((2 * side * 2.8) / (ahead * ahead + side * side)) / 0.6));
+    const steer = Math.max(-1, Math.min(1, Math.atan((2 * side * (front + rear)) / (ahead * ahead + side * side)) / lock));
     const left = back && !reverse ? long - rear - u : from;
     const want = Math.min(back && !reverse ? 9 : 2.2, Math.sqrt(4 * Math.max(0, left)));
     const over = Math.abs(car.forwardSpeed) - want;
@@ -111,8 +114,7 @@ export function park(j: Parking, others: readonly { x: number; z: number; yaw: n
     const slow = Math.max(0, Math.min(1, over * 0.6));
     const stop = left < 0.05;
     car.update(1 / 60, { throttle: stop ? 0 : reverse ? slow : go, brake: stop ? 0 : reverse ? Math.max(go, 0.11) : slow, steer, handbrake: stop });
-    const me = boxPoints(car.x, car.z, car.yaw, 1.06, 2.18);
-    if (near.some(({ box }) => overlap(me, box))) run.crash(1);
+    if (near.some(({ box }) => overlap(outline(car, vehicle.spec.shape), box))) run.crash(1);
     run.step(1 / 60, car);
   }
   return run;

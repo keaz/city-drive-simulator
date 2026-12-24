@@ -4,12 +4,13 @@ import type { Delivery, Drift, Job, Parking, Race } from '../src/jobs/plan.ts';
 import { LEVELS } from '../src/jobs/progress.ts';
 import { type Body, inBay, type Result, Run } from '../src/jobs/run.ts';
 import { type Other, Skills } from '../src/jobs/skills.ts';
+import { CAR } from '../src/vehicle/physics.ts';
 import { boxPoints, overlap, overlapPost } from '../src/world/colliders.ts';
 import { city, drive, park } from './cityRun.ts';
 
 const { net, street, colliders, jobs, home } = await city();
 const find = <T extends Job>(id: string): T => jobs.find((j) => j.id === id) as T;
-const still = (at: { x: number; z: number; yaw: number }): Body => ({ x: at.x, z: at.z, yaw: at.yaw, speed: 0, forwardSpeed: 0, slideAngle: 0 });
+const still = (at: { x: number; z: number; yaw: number }): Body => ({ x: at.x, z: at.z, yaw: at.yaw, speed: 0, forwardSpeed: 0, slideAngle: 0, spec: CAR });
 const steps = (run: Run, seconds: number, me: Body): void => {
   for (let i = 0; i < seconds * 60; i++) run.step(1 / 60, me);
 };

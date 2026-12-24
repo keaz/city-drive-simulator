@@ -6,7 +6,6 @@ import type { CarPhysics } from './physics.ts';
 
 const MARKS = 1400;
 const PUFFS = 160;
-const HALF = 0.13;
 
 /** Black tyre marks on the road and smoke from sliding tyres. */
 export class TyreEffects {
@@ -77,6 +76,7 @@ export class TyreEffects {
   update(dt: number, p: CarPhysics): void {
     const s = Math.sin(p.yaw);
     const c = Math.cos(p.yaw);
+    const half = p.spec.radius > 0.39 ? 0.18 : 0.13; // of a tyre
     p.wheels.forEach((w, i) => {
       const x = p.x + w.x * c + w.z * s;
       const z = p.z - w.x * s + w.z * c;
@@ -91,7 +91,7 @@ export class TyreEffects {
       if (l && len < 0.16) return;
       const dx = l ? (x - l.x) / len : s;
       const dz = l ? (z - l.z) / len : c;
-      const now = { x, z, lx: dz * HALF, lz: -dx * HALF, a };
+      const now = { x, z, lx: dz * half, lz: -dx * half, a };
       if (l && len < 3) {
         const k = this.next * 12;
         const y = w.ground + 0.012;

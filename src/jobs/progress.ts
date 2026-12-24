@@ -31,9 +31,13 @@ interface Saved {
   jobs: Record<string, Best>;
   own: string[];
   wheels: string;
+  vehicle: string;
   parts: Record<Part, number>;
 }
 export type Store = Pick<Storage, 'getItem' | 'setItem'>;
+
+/** Under this name a vehicle is on the list of things that were bought. */
+export const vehicleItem = (id: string): string => `vehicle-${id}`;
 
 const KEY = 'city-drive-progress';
 const whole = (v: unknown, most: number): number => (typeof v === 'number' && Number.isFinite(v) ? Math.min(most, Math.max(0, Math.floor(v))) : 0);
@@ -41,7 +45,9 @@ const whole = (v: unknown, most: number): number => (typeof v === 'number' && Nu
 /** Everything the player has reached. Saved after every change. */
 export class Progress {
   private readonly store: Store | null;
-  private readonly data: Saved = { coins: 0, jobs: {}, own: [], wheels: 'stock', parts: { engine: 0, tyres: 0, brakes: 0 } };
+  private readonly data: Saved = { coins: 0, jobs: {}, own: [], wheels: 'stock', vehicle: 'sports', parts: { engine: 0, tyres: 0, brakes: 0 } };
+  /** Most stars for each job, with whatever vehicle. */
+  private readonly won = new Map<string, number>();
   onChange: () => void = () => undefined;
 
   constructor(store: Store | null) {
@@ -53,13 +59,19 @@ export class Progress {
       const d = this.data;
       d.coins = whole(v.coins, 1e9);
       for (const [id, b] of Object.entries(v.jobs ?? {}))
-        if (b && typeof b.best === 'number' && Number.isFinite(b.best)) d.jobs[id] = { stars: whole(b.stars, 3), best: b.best };
+        if (b && typeof b.best === 'number' && Number.isFinite(b.best)) this.note(id, { stars: whole(b.stars, 3), best: b.best });
       if (Array.isArray(v.own)) d.own = v.own.filter((o) => typeof o === 'string');
       if (typeof v.wheels === 'string') d.wheels = v.wheels;
+      if (typeof v.vehicle === 'string' && this.owns(vehicleItem(v.vehicle))) d.vehicle = v.vehicle;
       for (const p of Object.keys(d.parts) as Part[]) d.parts[p] = whole(v.parts?.[p], 3);
     } catch {
       // A new game.
     }
+  }
+  private note(key: string, b: Best): void {
+    this.data.jobs[key] = b;
+    const id = key.split('@')[0]!;
+    this.won.set(id, Math.max(b.stars, this.starsOf(id)));
   }
   private save(): void {
     try {
@@ -74,7 +86,12 @@ export class Progress {
     return this.data.coins;
   }
   get stars(): number {
-    return Object.values(this.data.jobs).reduce((a, b) => a + b.stars, 0);
+    let n = 0;
+    for (const s of this.won.values()) n += s;
+    return n;
+  }
+  starsOf(id: string): number {
+    return this.won.get(id) ?? 0;
   }
   get level(): number {
     return LEVELS.filter((n) => this.stars >= n).length;
@@ -84,8 +101,9 @@ export class Progress {
     const next = LEVELS[this.level];
     return next === undefined ? null : next - this.stars;
   }
-  best(id: string): Best | null {
-    return this.data.jobs[id] ?? null;
+  /** The best result with one vehicle, by the key of the job. */
+  best(key: string): Best | null {
+    return this.data.jobs[key] ?? null;
   }
   open(job: Job): boolean {
     return job.level <= this.level;
@@ -93,14 +111,15 @@ export class Progress {
 
   /** Pays for a finished job. A repeat without a new star pays a third. */
   finish(job: Job, r: Result): Reward {
-    const old = this.best(job.id);
+    const old = this.best(job.key);
     const before = this.level;
     if (!r.ok) return { coins: 0, stars: 0, record: false, level: null };
-    const stars = Math.max(0, r.stars - (old?.stars ?? 0));
+    const had = this.starsOf(job.id);
+    const stars = Math.max(0, r.stars - had);
     const record = old !== null && (job.kind === 'drift' ? r.value > old.best : r.value < old.best);
     const full = job.pay * (0.4 + 0.2 * r.stars) * r.share;
-    const coins = Math.round((full * (stars > 0 || !old ? 1 : 1 / 3)) / 5) * 5;
-    this.data.jobs[job.id] = { stars: Math.max(r.stars, old?.stars ?? 0), best: !old || record ? r.value : old.best };
+    const coins = Math.round((full * (stars > 0 ? 1 : 1 / 3)) / 5) * 5;
+    this.note(job.key, { stars: Math.max(r.stars, old?.stars ?? 0), best: !old || record ? r.value : old.best });
     this.data.coins += coins;
     this.save();
     return { coins, stars, record: record || !old, level: this.level > before ? this.level : null };
@@ -114,7 +133,7 @@ export class Progress {
   owns(item: string): boolean {
     return this.data.own.includes(item);
   }
-  /** Buys a paint or a wheel colour once and for all. */
+  /** Buys a vehicle, a paint or a wheel colour once and for all. */
   buy(item: string, price: number): boolean {
     if (this.owns(item)) return true;
     if (this.data.coins < price) return false;
@@ -128,6 +147,13 @@ export class Progress {
   }
   setWheels(id: string): void {
     this.data.wheels = id;
+    this.save();
+  }
+  get vehicle(): string {
+    return this.data.vehicle;
+  }
+  setVehicle(id: string): void {
+    this.data.vehicle = id;
     this.save();
   }
   step(part: Part): number {

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { Plan } from '../core/bake.ts';
 import { GLASS, lit, plain, solid } from '../core/lit.ts';
 import { Rng } from '../core/rng.ts';
-import type { ColliderMap } from './colliders.ts';
+import { boxPoints, type ColliderMap } from './colliders.ts';
 import { GeoBuilder } from './geometry.ts';
 import { at, buildPieces, signal, type Lamp, type Piece } from './lanes.ts';
 import { BAYS, CORNER, KERB_H, STOP_LINE, type CityLayout } from './layout.ts';
@@ -138,10 +138,7 @@ export async function buildStreet(
     if (big && n % 3 === 0) {
       const q = at(p, p.len * 0.5, h + 2.0);
       shelters.push({ ...q, y: KERB_H, yaw: yaw - Math.PI / 2 });
-      for (const o of [-1.7, 0, 1.7]) {
-        const w = at(p, p.len * 0.5 + o, h + 2.5);
-        post(w.x, w.z, 0.3);
-      }
+      colliders.add({ kind: 'poly', points: boxPoints(q.x, q.z, yaw, 0.85, 2.3) }); // as large as the roof, which a bus would hit
     }
     for (let k = 0; k < 4; k++) small(bollards, p.len - 0.8 - k * 1.5, 0.45, 0, 0.09);
     // --- Parked cars in the bays of small streets.

@@ -5,7 +5,7 @@ import { lit } from '../core/lit.ts';
 /** Shown on the back of the car. */
 const NAME = 'Thejan';
 
-/** Area the letters are drawn in, in metres and in pixels. */
+/** Area the letters are drawn in, in metres on the sports car and in pixels. */
 const WIDTH = 1.04;
 const HEIGHT = 0.325;
 const W = 1024;
@@ -19,8 +19,8 @@ export class NameBadge {
   readonly mesh: THREE.Mesh;
   private readonly material: THREE.ShaderMaterial;
 
-  /** `at` is the middle of the name, on or near the surface of `panel`, which faces backwards. */
-  constructor(panel: THREE.Mesh, at: THREE.Vector3, mirror: { value: THREE.Texture }) {
+  /** `at` is the middle of the name, on or near the surface of `panel`, which faces backwards. `size` 1 is as on the sports car. */
+  constructor(panel: THREE.Mesh, at: THREE.Vector3, mirror: { value: THREE.Texture }, size = 1) {
     const { cover, slope } = drawLetters(NAME);
     this.material = lit({
       key: 'badge',
@@ -35,7 +35,7 @@ export class NameBadge {
         vec3 n = texture2D(tSlope, vAt).xyz * 2.0 - 1.0, T = normalize(cross(vec3(0.0, 1.0, 0.0), G));
         N = normalize(T * n.x + cross(G, T) * n.y + G * n.z);`,
     });
-    this.mesh = new THREE.Mesh(fit(panel, at), this.material);
+    this.mesh = new THREE.Mesh(fit(panel, at, size), this.material);
   }
 
   /** Bright metal on dark paint, dark metal on light paint. */
@@ -47,8 +47,8 @@ export class NameBadge {
 }
 
 /** Cuts the outside of the panel to the size of the name and stacks copies of it. */
-function fit(panel: THREE.Mesh, at: THREE.Vector3): THREE.BufferGeometry {
-  const skin = new DecalGeometry(panel, at, new THREE.Euler(0, Math.PI, 0), new THREE.Vector3(WIDTH, HEIGHT, 0.24));
+function fit(panel: THREE.Mesh, at: THREE.Vector3, size: number): THREE.BufferGeometry {
+  const skin = new DecalGeometry(panel, at, new THREE.Euler(0, Math.PI, 0), new THREE.Vector3(WIDTH * size, HEIGHT * size, 0.24));
   const from = { p: skin.getAttribute('position'), n: skin.getAttribute('normal'), uv: skin.getAttribute('uv') };
   const pos: number[] = [];
   const nor: number[] = [];

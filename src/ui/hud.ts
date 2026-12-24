@@ -1,6 +1,6 @@
 import type { Jobs } from '../jobs/director.ts';
 import type { CityLayout } from '../world/layout.ts';
-import { CAR, type CarPhysics } from '../vehicle/physics.ts';
+import type { CarPhysics } from '../vehicle/physics.ts';
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', html = ''): HTMLElementTagNameMap[K] => {
   const e = document.createElement(tag);
@@ -87,9 +87,10 @@ export class Hud {
       this.speed.textContent = String(v);
     }
     this.gear.textContent = p.gearName;
-    const r = Math.min(1, p.rpm / 8000);
+    const { redline } = p.spec;
+    const r = Math.min(1, p.rpm / (redline * 1.08));
     this.revs.style.strokeDasharray = `${String(ARC * r)} ${String(2 * Math.PI * 88)}`;
-    this.revs.classList.toggle('hot', p.rpm > CAR.redline * 0.93);
+    this.revs.classList.toggle('hot', p.rpm > redline * 0.93);
 
     const g = this.map.getContext('2d')!;
     const S = this.map.width;

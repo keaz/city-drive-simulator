@@ -1,4 +1,5 @@
 import { clamp } from '../core/rng.ts';
+import type { Shape } from '../world/colliders.ts';
 
 // Four-wheel car model: each tyre has its own load, slip and grip, the body leans and dives on
 // its springs, and an engine with a torque curve drives the wheels through an automatic gearbox.
@@ -24,7 +25,51 @@ export interface WheelState {
   ground: number; // height of the ground below
 }
 
-export const CAR = {
+/** The numbers that make one vehicle drive differently from another. */
+export interface Spec {
+  /** Outline on the ground, for everything the vehicle can touch. */
+  shape: Shape;
+  mass: number;
+  /** Resistance against turning, kg m². */
+  inertia: number;
+  cgHeight: number;
+  radius: number;
+  wheelInertia: number;
+  halfTrack: number;
+  /** From the centre of mass to the front and the rear axle. */
+  front: number;
+  rear: number;
+  /** Share of the drive that goes to each front and each rear wheel. */
+  driven: readonly [number, number];
+  /** Furthest turn of the front wheels, rad, and how fast they get there, rad/s. */
+  lock: number;
+  steering: number;
+  gears: readonly number[];
+  reverse: number;
+  final: number;
+  idle: number;
+  redline: number;
+  /** Most torque of the engine, and what it holds back without throttle, Nm. */
+  torque: number;
+  coast: number;
+  /** How far the engine revs up while the clutch slips, rpm above idle. */
+  launch: number;
+  /** How much of the tyres' grip the engine may use: below 1 the vehicle pulls away without smoke and black marks. */
+  pull: number;
+  brakeTorque: number;
+  handbrakeTorque: number;
+  drag: number; // 0.5 * rho * Cd * A
+  roll: number;
+  downforce: number;
+  grip: number;
+  /** Stiffness of the springs, and how far the body leans and dives; 1 = sports car. */
+  springs: number;
+  lean: number;
+}
+
+/** The sports car. */
+export const CAR: Spec = {
+  shape: { half: 1.05, long: 2.17, mid: 0.1 },
   mass: 1540,
   inertia: 2350,
   cgHeight: 0.46,
@@ -33,20 +78,27 @@ export const CAR = {
   halfTrack: 0.98,
   front: 1.36,
   rear: 1.44,
-  halfLength: 2.18,
-  halfWidth: 1.06,
+  driven: [0.15, 0.35], // four-wheel drive, most of it at the back
+  lock: 0.6,
+  steering: 3.4,
   gears: [3.35, 2.18, 1.6, 1.24, 1.0, 0.82],
   reverse: 3.1,
   final: 3.6,
   idle: 850,
   redline: 7400,
+  torque: 560,
+  coast: 38,
+  launch: 2600,
+  pull: Infinity,
   brakeTorque: 6400,
   handbrakeTorque: 5200,
-  drag: 0.44, // 0.5 * rho * Cd * A
+  drag: 0.44,
   roll: 0.013,
   downforce: 0.9,
   grip: 1.12,
-} as const;
+  springs: 1,
+  lean: 1,
+};
 
 /** Changes to the standard car: parts from the garage, and drift tyres. */
 export interface Tune {
@@ -65,9 +117,9 @@ const DRIFT = {
   /** Slide angle at full steering, rad, and how much more the handbrake gives. */
   wide: 0.75,
   hand: 0.25,
-  /** How firmly the car is held at that angle, Nm per rad and per rad/s. */
-  push: 36000,
-  damp: 15000,
+  /** How firmly the car is held at that angle, per rad and per rad/s, for each kg m² of its inertia. */
+  push: 15.32,
+  damp: 6.383,
   /** From this speed on the engine gives less than half, m/s. */
   calm: 10.5,
   /** Less grip at the back, more wheel spin, less steering lock. */
@@ -79,10 +131,9 @@ const DRIFT = {
   bend: 5.5,
 };
 
-/** Engine torque in Nm at full throttle. */
-export function engineTorque(rpm: number): number {
-  const x = clamp(rpm / CAR.redline, 0, 1.1);
-  return x > 1.02 ? 0 : 560 * (0.55 + 1.35 * x - 1.02 * x * x);
+/** Share of the engine's torque at `x` times its highest speed. */
+export function engineTorque(x: number): number {
+  return x > 1.02 ? 0 : 0.55 + 1.35 * x - 1.02 * x * x;
 }
 
 /** Tyre curve: grip against slip, peaking at 1 and falling away gently when sliding. */
@@ -108,6 +159,7 @@ export class CarPhysics {
   steer = 0; // road wheel angle, rad
   gear = 1; // -1 reverse, 1..6
   rpm: number = CAR.idle;
+  spec: Spec = CAR;
   throttle = 0;
   brake = 0;
   private shift = 0;
@@ -121,30 +173,26 @@ export class CarPhysics {
   /** Ground height below a world point. */
   ground: (x: number, z: number) => number = () => 0;
 
-  constructor() {
-    const w = (x: number, z: number, driven: number): WheelState => ({
-      x,
-      z,
-      driven,
-      load: (CAR.mass * G) / 4,
-      spin: 0,
-      angle: 0,
-      slip: 0,
-      drop: 0,
-      ground: 0,
+  constructor(spec: Spec = CAR) {
+    // Front left, front right, rear left, rear right.
+    this.wheels = [0, 1, 2, 3].map(() => ({ x: 0, z: 0, driven: 0, load: 0, spin: 0, angle: 0, slip: 0, drop: 0, ground: 0 }));
+    this.fit(spec);
+  }
+
+  /** Turns this into another vehicle, standing where the last one stood. */
+  fit(spec: Spec): void {
+    this.spec = spec;
+    this.wheels.forEach((w, i) => {
+      w.x = i % 2 ? -spec.halfTrack : spec.halfTrack;
+      w.z = i < 2 ? spec.front : -spec.rear;
+      w.driven = spec.driven[i < 2 ? 0 : 1];
+      w.load = (spec.mass * G) / 4;
     });
-    const t = CAR.halfTrack;
-    // Front left, front right, rear left, rear right. Mostly rear-driven four-wheel drive.
-    this.wheels = [
-      w(t, CAR.front, 0.15),
-      w(-t, CAR.front, 0.15),
-      w(t, -CAR.rear, 0.35),
-      w(-t, -CAR.rear, 0.35),
-    ];
+    this.reset(this.x, this.z, this.yaw);
   }
 
   reset(x: number, z: number, yaw: number): void {
-    Object.assign(this, { x, z, yaw, vx: 0, vz: 0, yawRate: 0, gear: 1, rpm: CAR.idle, steer: 0 });
+    Object.assign(this, { x, z, yaw, vx: 0, vz: 0, yawRate: 0, gear: 1, rpm: this.spec.idle, steer: 0 });
     Object.assign(this, { heave: 0, pitch: 0, roll: 0, accelLong: 0, accelLat: 0 });
     this.heaveV = this.pitchV = this.rollV = 0;
     for (const w of this.wheels) w.spin = 0;
@@ -176,6 +224,7 @@ export class CarPhysics {
   }
 
   private step(h: number, c: Controls): void {
+    const { spec, tune } = this;
     const sin = Math.sin(this.yaw);
     const cos = Math.cos(this.yaw);
     const vf = this.vx * sin + this.vz * cos;
@@ -196,41 +245,39 @@ export class CarPhysics {
 
     // --- Steering. Less lock at speed, and the driver steers into a slide by a little.
     const v = Math.abs(vf);
-    const maxSteer = 0.6 / (1 + Math.pow(v / 13, 1.55)) + 0.022;
-    const { tune } = this;
+    const maxSteer = spec.lock / (1 + Math.pow(v / 13, 1.55)) + 0.022;
     const slideAngle = v > 5 && vf > 0 ? Math.atan2(vl, v) : 0;
-    const target = clamp(c.steer * maxSteer * (1 - DRIFT.lock * tune.loose) + slideAngle * (0.55 + 0.2 * tune.loose), -0.62, 0.62);
-    this.steer += clamp(target - this.steer, -h * 3.4, h * 3.4);
+    const target = clamp(c.steer * maxSteer * (1 - DRIFT.lock * tune.loose) + slideAngle * (0.55 + 0.2 * tune.loose), -spec.lock - 0.02, spec.lock + 0.02);
+    this.steer += clamp(target - this.steer, -h * spec.steering, h * spec.steering);
 
     // --- Engine and gearbox.
-    const ratio =
-      (this.gear < 0 ? -CAR.reverse : (CAR.gears[this.gear - 1] as number)) * CAR.final;
+    const ratio = (this.gear < 0 ? -spec.reverse : (spec.gears[this.gear - 1] as number)) * spec.final;
     let drivenSpin = 0;
     for (const w of this.wheels) drivenSpin += w.spin * w.driven;
     const wheelRpm = Math.abs(drivenSpin * ratio) * 9.549;
     // The clutch slips when pulling away, so the engine never stalls.
-    const launch = CAR.idle + this.throttle * 2600;
+    const launch = spec.idle + this.throttle * spec.launch;
     const wantRpm = Math.max(wheelRpm, this.gear !== 0 && wheelRpm < launch ? launch * 0.92 : 0);
-    this.rpm += (clamp(wantRpm, CAR.idle, CAR.redline * 1.03) - this.rpm) * Math.min(1, h * 16);
+    this.rpm += (clamp(wantRpm, spec.idle, spec.redline * 1.03) - this.rpm) * Math.min(1, h * 16);
     this.shift = Math.max(0, this.shift - h);
     this.sinceShift += h;
     if (this.gear > 0 && this.shift === 0 && this.sinceShift > 0.55) {
-      const roadRpm = Math.abs(vf / CAR.radius) * Math.abs(ratio) * 9.549;
-      const up = CAR.redline * (0.42 + 0.54 * this.throttle);
-      const down = CAR.redline * (0.2 + 0.3 * this.throttle * this.throttle);
-      if (roadRpm > up && this.gear < CAR.gears.length) this.change(this.gear + 1);
+      const roadRpm = Math.abs(vf / spec.radius) * Math.abs(ratio) * 9.549;
+      const up = spec.redline * (0.42 + 0.54 * this.throttle);
+      const down = spec.redline * (0.2 + 0.3 * this.throttle * this.throttle);
+      if (roadRpm > up && this.gear < spec.gears.length) this.change(this.gear + 1);
       else if (roadRpm < down && this.gear > 1) this.change(this.gear - 1);
     }
-    let drive = this.shift > 0 ? 0 : engineTorque(this.rpm) * tune.power * this.throttle * ratio * 0.9;
+    let drive = this.shift > 0 ? 0 : spec.torque * engineTorque(this.rpm / spec.redline) * tune.power * this.throttle * ratio * 0.9;
     drive /= 1 + tune.loose * Math.pow(this.speed / DRIFT.calm, 4);
     if (this.shift === 0 && this.throttle < 0.05)
-      drive -= Math.sign(drivenSpin) * 38 * Math.abs(ratio) * clamp(wheelRpm / 3000, 0, 1);
+      drive -= Math.sign(drivenSpin) * spec.coast * Math.abs(ratio) * clamp(wheelRpm / (0.4054 * spec.redline), 0, 1);
 
     // --- Loads: weight moves with braking, cornering and downforce.
-    const L = CAR.front + CAR.rear;
-    const weight = CAR.mass * G + CAR.downforce * vf * vf;
-    const long = (CAR.mass * this.accelLong * CAR.cgHeight) / L / 2;
-    const lat = (CAR.mass * this.accelLat * CAR.cgHeight) / (2 * CAR.halfTrack) / 2;
+    const L = spec.front + spec.rear;
+    const weight = spec.mass * G + spec.downforce * vf * vf;
+    const long = (spec.mass * this.accelLong * spec.cgHeight) / L / 2;
+    const lat = (spec.mass * this.accelLat * spec.cgHeight) / (2 * spec.halfTrack) / 2;
 
     let fx = 0; // local left
     let fz = 0; // local forward
@@ -238,7 +285,7 @@ export class CarPhysics {
     for (let i = 0; i < 4; i++) {
       const w = this.wheels[i] as WheelState;
       const isFront = i < 2;
-      const share = (isFront ? CAR.rear : CAR.front) / L / 2;
+      const share = (isFront ? spec.rear : spec.front) / L / 2;
       w.load = Math.max(150, weight * share - (isFront ? long : -long) - Math.sign(w.x) * lat);
       // Speed of the contact patch, turned into the wheel's own direction.
       const px = vl + this.yawRate * w.z;
@@ -249,29 +296,36 @@ export class CarPhysics {
       const rollV = pz * cs + px * sn;
       const sideV = px * cs - pz * sn;
 
-      const mu = CAR.grip * tune.grip * (1.06 - 0.06 * (w.load / 3800)) * (isFront ? 0.98 : 1.03 - DRIFT.rear * tune.loose);
+      const mu = spec.grip * tune.grip * (1.06 - 0.06 * (w.load / (2.4675 * spec.mass))) * (isFront ? 0.98 : 1.03 - DRIFT.rear * tune.loose);
       const base = Math.max(Math.abs(rollV), 2.5);
       const hand = c.handbrake && !isFront;
-      let brakeT = this.brake * CAR.brakeTorque * tune.brakes * (isFront ? 0.34 : 0.16);
+      let brakeT = this.brake * spec.brakeTorque * tune.brakes * (isFront ? 0.34 : 0.16);
       // Drift tyres need rear-wheel drive.
-      let driveT = drive * (w.driven + (isFront ? -0.15 : 0.15) * tune.loose);
-      const slipLong = (w.spin * CAR.radius - rollV) / base;
+      let driveT = drive * (w.driven + ((isFront ? 0 : 0.5) - w.driven) * tune.loose);
+      const slipLong = (w.spin * spec.radius - rollV) / base;
       // Anti-lock brakes and traction control keep the car easy to drive; the handbrake skips both.
       if (slipLong < -0.13 && v > 2) brakeT *= 0.25;
       if (slipLong * Math.sign(ratio) > 0.13 + DRIFT.spin * tune.loose && !c.handbrake) driveT *= 0.12;
-      if (hand) brakeT += CAR.handbrakeTorque * 0.5;
+      if (hand) brakeT += spec.handbrakeTorque * 0.5;
 
       const sl = slipLong / 0.1;
       const sa = -Math.atan2(sideV, base) / 0.135;
+      if (tune.loose < 1) {
+        const most = (spec.pull * mu * w.load * spec.radius * Math.sqrt(Math.max(0.1, 1 - sa * sa))) / (1 - tune.loose);
+        driveT = clamp(driveT, -most, most);
+      }
       const total = Math.hypot(sl, sa);
       w.slip = total;
       const grip = mu * w.load * tyre(total);
       const fRoll = total > 1e-5 ? (grip * sl) / total : 0;
       const fSide = total > 1e-5 ? (grip * sa) / total : 0;
 
-      // Wheel spin: drive, brake and road all act on it.
-      w.spin += ((driveT - fRoll * CAR.radius) / CAR.wheelInertia) * h;
-      const stop = ((brakeT + 14) / CAR.wheelInertia) * h;
+      // Wheel spin: drive, brake and road all act on it. The road holds a slow wheel so firmly that it would
+      // jump about its right speed from step to step; `firm` leads it there without that, except in the sports car,
+      // whose lively tyres are made of these jumps.
+      const firm = spec.pull < 1 ? 1 + (h * grip * 10 * spec.radius ** 2) / (Math.max(total, 0.001) * base * spec.wheelInertia) : 1;
+      w.spin += ((driveT - fRoll * spec.radius) / spec.wheelInertia / firm) * h;
+      const stop = ((brakeT + 14) / spec.wheelInertia / firm) * h;
       w.spin = Math.abs(w.spin) <= stop ? 0 : w.spin - Math.sign(w.spin) * stop;
       w.angle += w.spin * h;
 
@@ -283,20 +337,20 @@ export class CarPhysics {
     }
 
     // --- Air and rolling drag, plus light stability control when not drifting on purpose.
-    fz -= CAR.drag * vf * Math.abs(vf) + CAR.roll * CAR.mass * G * clamp(vf * 2, -1, 1);
+    fz -= spec.drag * vf * Math.abs(vf) + spec.roll * spec.mass * G * clamp(vf * 2, -1, 1);
     fx -= 1.4 * vl * Math.abs(vl);
     if (!c.handbrake && v > 6) {
       const wantYaw = (vf * Math.tan(this.steer)) / (L * (1 + (vf * vf) / 900));
-      torque += clamp(wantYaw - this.yawRate, -0.6, 0.6) * 3600 * (1 - 0.64 * tune.loose);
+      torque += clamp(wantYaw - this.yawRate, -0.6, 0.6) * 1.532 * spec.inertia * (1 - 0.64 * tune.loose);
     }
     if (tune.loose > 0 && vf > -1 && v + Math.abs(vl) > 2.5) {
       // With drift tyres, steering on the throttle sets how wide the car slides, and it straightens by itself.
       const want = -c.steer * Math.max(this.throttle * DRIFT.wide, c.handbrake ? DRIFT.wide + DRIFT.hand : 0);
-      const turning = fx / CAR.mass / Math.max(4, v);
+      const turning = fx / spec.mass / Math.max(4, v);
       const angle = Math.atan2(vl, vf);
-      torque += tune.loose * (clamp(angle - want, -0.8, 0.8) * DRIFT.push - (this.yawRate - turning) * DRIFT.damp);
+      torque += tune.loose * spec.inertia * (clamp(angle - want, -0.8, 0.8) * DRIFT.push - (this.yawRate - turning) * DRIFT.damp);
       // The throttle carries it through the slide, and the slide pulls it into the bend.
-      const share = tune.loose * this.throttle * clamp((Math.abs(angle) - 0.1) / 0.4, 0, 1) * CAR.mass;
+      const share = tune.loose * this.throttle * clamp((Math.abs(angle) - 0.1) / 0.4, 0, 1) * spec.mass;
       const u = Math.max(1, Math.hypot(vl, vf));
       const on = DRIFT.carry * Math.max(0, 1 - (u / DRIFT.calm) ** 2) * share;
       const into = DRIFT.bend * c.steer * share * Math.min(1, u / 5);
@@ -304,13 +358,13 @@ export class CarPhysics {
       fz += (vf * on - vl * into) / u;
     }
 
-    const al = fx / CAR.mass;
-    const af = fz / CAR.mass;
+    const al = fx / spec.mass;
+    const af = fz / spec.mass;
     this.accelLong += (af - this.accelLong) * Math.min(1, h * 18);
     this.accelLat += (al - this.accelLat) * Math.min(1, h * 18);
     this.vx += (af * sin + al * cos) * h;
     this.vz += (af * cos - al * sin) * h;
-    this.yawRate += (torque / CAR.inertia) * h;
+    this.yawRate += (torque / spec.inertia) * h;
 
     // Hold still on the brakes, so the car does not creep or twitch.
     if (this.speed < 0.25 && this.throttle < 0.03) {
@@ -339,6 +393,7 @@ export class CarPhysics {
 
   /** The body on its springs: follows the ground, dives under braking, leans in corners. */
   private springs(h: number, sin: number, cos: number): void {
+    const { spec } = this;
     const g: number[] = [];
     for (const w of this.wheels) {
       const wx = this.x + w.x * cos + w.z * sin;
@@ -348,14 +403,14 @@ export class CarPhysics {
     }
     const [fl = 0, fr = 0, rl = 0, rr = 0] = g;
     const mean = (fl + fr + rl + rr) / 4;
-    const groundPitch = (rl + rr - fl - fr) / 2 / (CAR.front + CAR.rear);
-    const groundRoll = (fl + rl - fr - rr) / 2 / (2 * CAR.halfTrack);
-    const spring = (x: number, vel: number, goal: number, k: number, d: number): number =>
-      (goal - x) * k - vel * d;
+    const groundPitch = (rl + rr - fl - fr) / 2 / (spec.front + spec.rear);
+    const groundRoll = (fl + rl - fr - rr) / 2 / (2 * spec.halfTrack);
+    const slow = Math.sqrt(spec.springs);
+    const spring = (x: number, vel: number, goal: number, k: number, d: number): number => (goal - x) * k * spec.springs - vel * d * slow;
     this.heaveV += spring(this.heave, this.heaveV, mean, 170, 15) * h;
-    this.pitchV += spring(this.pitch, this.pitchV, groundPitch - this.accelLong * 0.0042, 130, 12) * h;
+    this.pitchV += spring(this.pitch, this.pitchV, groundPitch - this.accelLong * 0.0042 * spec.lean, 130, 12) * h;
     // Forces to the left lean the body to the right.
-    this.rollV += spring(this.roll, this.rollV, groundRoll + this.accelLat * 0.0052, 120, 12) * h;
+    this.rollV += spring(this.roll, this.rollV, groundRoll + this.accelLat * 0.0052 * spec.lean, 120, 12) * h;
     this.heave += this.heaveV * h;
     this.pitch += this.pitchV * h;
     this.roll += this.rollV * h;
@@ -374,16 +429,17 @@ export class CarPhysics {
     const vn = cvx * nx + cvz * nz - otherV;
     if (vn >= 0) return 0;
     const rn = rz * nx - rx * nz;
-    const k = 1 / CAR.mass + (rn * rn) / CAR.inertia;
+    const { mass, inertia } = this.spec;
+    const k = 1 / mass + (rn * rn) / inertia;
     const j = ((-1.18 * vn) / k) * share;
     // Scraping along a wall costs a little speed too.
     const tx = -nz;
     const tz = nx;
     const vt = cvx * tx + cvz * tz;
-    const jt = clamp(-vt * CAR.mass * 0.5, -0.28 * j, 0.28 * j);
-    this.vx += (nx * j + tx * jt) / CAR.mass;
-    this.vz += (nz * j + tz * jt) / CAR.mass;
-    this.yawRate += ((rz * nx - rx * nz) * j + (rz * tx - rx * tz) * jt) / CAR.inertia;
+    const jt = clamp(-vt * mass * 0.5, -0.28 * j, 0.28 * j);
+    this.vx += (nx * j + tx * jt) / mass;
+    this.vz += (nz * j + tz * jt) / mass;
+    this.yawRate += ((rz * nx - rx * nz) * j + (rz * tx - rx * tz) * jt) / inertia;
     this.pitchV += clamp(-vn, 0, 12) * 0.02 * (nx * Math.sin(this.yaw) + nz * Math.cos(this.yaw) < 0 ? 1 : -1);
     return -vn;
   }

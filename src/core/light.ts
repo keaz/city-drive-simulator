@@ -41,6 +41,11 @@ export const shared = {
   uProbeN: { value: 256 },
   uHeadPos: { value: new THREE.Vector3(0, -100, 0) },
   uHeadDir: { value: new THREE.Vector3(0, 0, 1) },
+  // Siren lamps: place and strength, the way the first one shines now, and both colours. The second one shines the other way.
+  uSiren: { value: new THREE.Vector4() },
+  uSirenTurn: { value: new THREE.Vector2(1, 0) },
+  uSirenA: { value: new THREE.Color() },
+  uSirenB: { value: new THREE.Color() },
 };
 
 /** Depth of the shadow pictures, m. */
@@ -106,7 +111,7 @@ export const LIGHT = /* glsl */ `
 uniform float uTime, uNight, uFrame, uGrain, uPlain;
 uniform highp sampler2DShadow tSunCmp; uniform highp sampler2D tSunZ;
 uniform mat4 uSunM[4]; uniform vec4 uSunSize; uniform vec3 uSoft, uSunX, uSunY;
-uniform vec3 uHeadPos, uHeadDir;
+uniform vec3 uHeadPos, uHeadDir, uSirenA, uSirenB; uniform vec4 uSiren; uniform vec2 uSirenTurn;
 ${NOISE}
 ${SKY}
 ${FIELD}
@@ -165,7 +170,7 @@ vec3 softMirror(vec3 r, float rough, Ambient a){
   vec3 low = a.bounce / max(1.0 - a.sky.x, 0.2) * max(1.0 + 0.6 * dot(a.from, r), 0.25);
   return mix(low, skyAt(normalize(vec3(r.x, max(r.y, 0.03), r.z)), 1.0 + 6.0 * rough), open);
 }
-// Street lamps and the player's two headlights, at night.
+// Street lamps, the player's two headlights and the siren lamps, at night.
 vec3 lampsOn(vec3 p, vec3 n){
   // An upright face gets the light that falls on the street in front of it.
   vec3 lamp = textureLod(tLamp, mapUv(p.xz + n.xz * 3.5), 0.0).rgb;
@@ -175,7 +180,12 @@ vec3 lampsOn(vec3 p, vec3 n){
   float along = dot(hn, uHeadDir), across = dot(hv, vec3(uHeadDir.z, 0.0, -uHeadDir.x));
   float beam = smoothstep(0.86, 0.985, along) * (exp(-pow((abs(across) - 0.7) / (0.55 + hd * 0.13), 2.0)) + 0.25);
   beam *= smoothstep(0.045, -0.02, hn.y) + 0.05;
-  return lamp * reach * 1.5 + vec3(1.0, 0.95, 0.84) * beam * (0.3 + 0.7 * max(dot(n, -hn), 0.0)) * 150.0 / (24.0 + hd * hd * 0.2);
+  vec3 sum = lamp * reach * 1.5 + vec3(1.0, 0.95, 0.84) * beam * (0.3 + 0.7 * max(dot(n, -hn), 0.0)) * 150.0 / (24.0 + hd * hd * 0.2);
+  if (uSiren.w > 0.0) {
+    vec3 sv = p - uSiren.xyz; float sd = length(sv), turn = dot(normalize(sv.xz + 1e-4), uSirenTurn);
+    sum += (uSirenA * pow(max(turn, 0.0), 6.0) + uSirenB * pow(max(-turn, 0.0), 6.0)) * (0.05 + 0.95 * max(dot(n, -sv / sd), 0.0)) * uSiren.w / (12.0 + sd * sd * 0.16);
+  }
+  return sum;
 }
 `;
 

@@ -18,9 +18,12 @@ export class JobList {
     const { stars: have, missing, level } = this.progress;
     const head = el('p', 'money', `<b>Level ${String(level)}</b> ${stars(1, 1)} ${String(have)} of ${String(list.length * 3)}${missing === null ? '' : `, ${String(missing)} more to level ${String(level + 1)}`}`);
     const rows = list.filter((j) => this.progress.open(j)).map((j) => {
-      const best = this.progress.best(j.id);
-      const b = el('button', 'job', `${badge(j.kind)}<span><strong>${j.name}</strong><small>${best ? said(j, best.best) : 'Not done yet'}</small></span>${stars(best?.stars ?? 0)}<em>${j === wanted ? 'On the way' : 'Show way'}</em>`);
+      const best = this.progress.best(j.key);
+      const got = this.progress.starsOf(j.id);
+      const how = !j.fits ? 'Needs a smaller vehicle' : best ? said(j, best.best) : got ? 'New for this vehicle' : 'Not done yet';
+      const b = el('button', 'job', `${badge(j.kind)}<span><strong>${j.name}</strong><small>${how}</small></span>${stars(got)}<em>${!j.fits ? '' : j === wanted ? 'On the way' : 'Show way'}</em>`);
       b.setAttribute('aria-pressed', String(j === wanted));
+      b.disabled = !j.fits;
       b.onclick = () => this.onGuide(j);
       return b;
     });

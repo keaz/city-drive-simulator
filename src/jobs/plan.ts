@@ -1,4 +1,5 @@
 import { Rng } from '../core/rng.ts';
+import type { Vehicle } from '../vehicle/vehicles.ts';
 import type { Bay, ParkedSpot } from '../world/furniture.ts';
 import { at, type Piece } from '../world/lanes.ts';
 import { BAYS } from '../world/layout.ts';
@@ -13,6 +14,10 @@ type Three<T> = readonly [T, T, T];
 
 interface Base {
   id: string;
+  /** Results are kept under this: the id, and for all but the sports car the vehicle. */
+  key: string;
+  /** Can the present vehicle do it? Some are too long to park or drift. */
+  fits: boolean;
   name: string;
   /** What to do, in one sentence. */
   text: string;
@@ -141,30 +146,31 @@ export function planJobs(net: Net, shops: readonly ShopSpot[], bays: readonly Ba
     const first = way[0]!;
     const start = spot(first, Math.max(12, first.len * 0.3));
     const last = way.length - 1;
-    const loop = way[last] === first;
     const gates: Gate[] = [];
     for (let i = 1; i <= last; i++) {
       const p = way[i]!;
       const straight = turn(way[i - 1]!, p) === 'ahead' && i < last && turn(p, way[i + 1]!) === 'ahead';
       if (r.skip && straight && i % 2 === 0) continue;
       const big = p.road.kind === 'avenue';
-      const s = i < last ? 10 : loop ? start.s : p.len * 0.7;
+      const s = i < last ? 10 : finish(way, start.s);
       gates.push({ ...at(p, s, big ? 5.15 : 0), yaw: Math.atan2(p.fx, p.fz), wide: 6.9, road: p.road.half * 2 + 4 });
     }
-    const times = raceTimes(way, start.s, loop ? start.s : way[last]!.len * 0.7, r.level);
+    const times = raceTimes(way, start.s, r.level);
+    const id = `race-${String(n + 1)}`;
     out.push({
-      id: `race-${String(n + 1)}`, kind: 'race', name: r.name, level: r.level, start, way, gates, times,
-      text: r.text, goals: [`Bronze: ${clock(times[0])}`, `Silver: ${clock(times[1])}`, `Gold: ${clock(times[2])}`],
+      id, key: id, fits: true, kind: 'race', name: r.name, level: r.level, start, way, gates, times,
+      text: r.text, goals: medals(times),
       pay: pay(r.level, 1.15), limit: times[0], traffic: r.traffic,
     });
   });
   DRIFTS.forEach((d, n) => {
     const [a, b] = d.at.split(' ').map(junction) as [[number, number], [number, number]];
     const p = net.between(a, b);
+    const id = `drift-${String(n + 1)}`;
     out.push({
-      id: `drift-${String(n + 1)}`, kind: 'drift', name: d.name, level: d.level, start: spot(p, p.len * 0.35), scores: d.scores,
+      id, key: id, fits: true, kind: 'drift', name: d.name, level: d.level, start: spot(p, p.len * 0.35), scores: d.scores,
       text: 'Steer on full throttle to slide. Each change of side multiplies your points.',
-      goals: d.scores.map((v) => `${thousands(v)} points`) as unknown as Three<string>,
+      goals: points(d.scores),
       pay: pay(d.level, 1), limit: 60, traffic: 0.3,
     });
   });
@@ -191,9 +197,10 @@ export function planJobs(net: Net, shops: readonly ShopSpot[], bays: readonly Ba
       return d > k.away[0] && d < k.away[1] && free(start) && suits(b);
     });
     const bay = pick(fits, rng, k.name);
+    const id = `parking-${String(n + 1)}`;
     out.push({
-      id: `parking-${String(n + 1)}`, kind: 'parking', name: k.name, level: k.level, start: spot(bay.piece, bay.s - 30), bay, quick: k.quick,
-      text: 'Park in the marked bay and stand still.', goals: ['Park in the bay', 'Touch nothing', `In ${String(k.quick)} seconds`],
+      id, key: id, fits: true, kind: 'parking', name: k.name, level: k.level, start: spot(bay.piece, bay.s - 30), bay, quick: k.quick,
+      text: 'Park in the marked bay and stand still.', goals: stopped(k.quick),
       pay: pay(k.level, 0.85), limit: 100, traffic: 0.6,
     });
   });
@@ -245,11 +252,12 @@ export function planJobs(net: Net, shops: readonly ShopSpot[], bays: readonly Ba
     const limit = Math.ceil((time * (1.75 - 0.5 * d.rush)) / 5) * 5;
     const spare = Math.round(limit / 4);
     const fragile = d.fragile ?? 1;
+    const id = `delivery-${String(n + 1)}`;
     const where = drops.length === 1 ? drops[0]!.shop : `${drops.length === 2 ? 'two' : 'three'} shops`;
     out.push({
-      id: `delivery-${String(n + 1)}`, kind: 'delivery', name, goods: words, level: d.level, start: from.stop, drops, fragile, spare,
+      id, key: id, fits: true, kind: 'delivery', name, goods: words, level: d.level, start: from.stop, drops, fragile, spare,
       text: `Bring ${words} from ${tidy(from.shop.name)} to ${where}.${fragile > 1 ? ' Careful, it breaks easily.' : ''}`,
-      goals: ['Everything there in time', 'Goods at least 80% whole', `At least ${String(spare)} seconds to spare`],
+      goals: delivered(spare),
       pay: pay(d.level, 1), limit, traffic: 1,
     });
   });
@@ -257,14 +265,46 @@ export function planJobs(net: Net, shops: readonly ShopSpot[], bays: readonly Ba
 }
 const KINDS: readonly JobKind[] = ['delivery', 'race', 'drift', 'parking'];
 
-/** Bronze, silver and gold from the length of the course and its corners. Gold gets tighter with the level. */
-function raceTimes(way: readonly Piece[], from: number, to: number, level: number): Three<number> {
-  let time = 3;
+const medals = (t: Three<number>): Three<string> => [`Bronze: ${clock(t[0])}`, `Silver: ${clock(t[1])}`, `Gold: ${clock(t[2])}`];
+const points = (s: Three<number>): Three<string> => [`${thousands(s[0])} points`, `${thousands(s[1])} points`, `${thousands(s[2])} points`];
+const stopped = (quick: number): Three<string> => ['Park in the bay', 'Touch nothing', `In ${String(quick)} seconds`];
+const delivered = (spare: number): Three<string> => ['Everything there in time', 'Goods at least 80% whole', `At least ${String(spare)} seconds to spare`];
+
+/** Where a race ends on its last street: a lap where it began, any other course near the far end. */
+const finish = (way: readonly Piece[], start: number): number => (way.at(-1) === way[0] ? start : way.at(-1)!.len * 0.7);
+
+/** Bronze, silver and gold from the length of the course and its corners. Gold gets tighter with the level.
+ *  `late` is what a slower vehicle needs on top; pulling away costs it as much as a corner. */
+function raceTimes(way: readonly Piece[], start: number, level: number, late: Vehicle['late'] = { corner: 0, km: 0 }): Three<number> {
+  let time = 3 + late.corner;
   way.forEach((p, i) => {
     const q = way[i + 1];
-    const len = (q ? p.len : to) - (i === 0 ? from : 0) + (q ? 26 : 0);
+    const len = (q ? p.len : finish(way, start)) - (i === 0 ? start : 0) + (q ? 26 : 0);
     const bend = q && turn(p, q) !== 'ahead';
-    time += len / (p.road.kind === 'avenue' ? 25 : 23) + (bend ? 1.6 : 0);
+    time += len / (p.road.kind === 'avenue' ? 25 : 23) + (len / 1000) * late.km + (bend ? 1.6 + late.corner : 0);
   });
   return [Math.round(time * 1.8), Math.round(time * 1.42), Math.round(time * (1.24 - 0.02 * level))];
+}
+
+/** A job as it is for one vehicle: enough time for the slower ones, and pay for what each is good at. */
+export function fitJob(job: Job, v: Vehicle): Job {
+  if (v.id === 'sports') return job;
+  const key = `${job.id}@${v.id}`;
+  if (job.kind === 'delivery') {
+    // A careful driver loses less than a racing one: about 4% for each second that a corner costs in a race.
+    const limit = Math.ceil((job.limit * (1 + 0.038 * v.late.corner)) / 5) * 5;
+    const spare = Math.round(limit / 4);
+    return { ...job, key, limit, spare, goals: delivered(spare), pay: Math.round((job.pay * v.delivery) / 10) * 10 };
+  }
+  if (job.kind === 'race') {
+    const times = raceTimes(job.way, job.start.s, job.level, v.late);
+    return { ...job, key, times, goals: medals(times), limit: times[0] };
+  }
+  if (!v.slide) return { ...job, key, fits: false, text: `The ${v.name.toLowerCase()} is too long for this. Choose a smaller vehicle in the garage.` };
+  if (job.kind === 'drift') {
+    const scores = job.scores.map((n) => Math.round((n * v.slide!) / 100) * 100) as unknown as Three<number>;
+    return { ...job, key, scores, goals: points(scores) };
+  }
+  const quick = Math.round(job.quick * (1 + (v.spec.shape.long - 2.17) * 0.25));
+  return { ...job, key, quick, goals: stopped(quick) };
 }

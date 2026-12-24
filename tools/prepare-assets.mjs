@@ -8,12 +8,13 @@ import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
 import { dedup, meshopt, prune, textureCompress, weld } from '@gltf-transform/functions';
 import { MeshoptEncoder } from 'meshoptimizer';
 import { readHdr } from './hdr.mjs';
+import { lamps, vehicle, VEHICLES } from './vehicles.mjs';
 
 const RAW = 'raw-assets';
 const OUT = 'public/assets';
 const only = new Set(process.argv.slice(2));
 const wanted = (name) => only.size === 0 || only.has(name);
-await mkdir(OUT, { recursive: true });
+await mkdir(`${OUT}/vehicles`, { recursive: true });
 
 /** Ground and walls: one colour picture, and one with the slope (red, green) and roughness (blue). */
 async function surface(name, size, crop) {
@@ -154,9 +155,10 @@ async function leaves() {
   await sharp(spread(n.data, [128, 128, 255]), { raw: { width: w, height: h, channels: 3 } }).resize(w / 2, h / 2).webp({ quality: 80, smartSubsample: true }).toFile(`${OUT}/leaves_n.webp`);
 }
 
+await MeshoptEncoder.ready;
+const io = new NodeIO().registerExtensions(ALL_EXTENSIONS).registerDependencies({ 'meshopt.encoder': MeshoptEncoder });
+
 async function car() {
-  await MeshoptEncoder.ready;
-  const io = new NodeIO().registerExtensions(ALL_EXTENSIONS).registerDependencies({ 'meshopt.encoder': MeshoptEncoder });
   const doc = await io.read(`${RAW}/khronos/CarConcept.glb`);
   await doc.transform(
     dedup(),
@@ -168,6 +170,9 @@ async function car() {
   await io.write(`${OUT}/car.glb`, doc);
 }
 
+let vehiclePack;
+const pack = () => (vehiclePack ??= io.read(`${RAW}/vehicles/pack.glb`));
+
 const jobs = {
   // Only the part of the asphalt photo without long cracks; the game mirrors it to and fro.
   asphalt: () => surface('asphalt_02', [640, 2048], { left: 348, top: 0, width: 635, height: 2048 }),
@@ -178,12 +183,14 @@ const jobs = {
   rooms,
   leaves,
   car,
+  lamps: async () => lamps({ pack: await pack(), to: `${OUT}/vehicles` }),
+  // One job each, so that several can run side by side: `pnpm assets taxi van`.
+  ...Object.fromEntries(Object.keys(VEHICLES).map((id) => [id, async () => vehicle({ id, pack: await pack(), io, encoder: MeshoptEncoder, to: `${OUT}/vehicles` })])),
 };
 await Promise.all(Object.entries(jobs).filter(([n]) => wanted(n)).map(([, run]) => run()));
 
-// Files of earlier versions that nothing reads any more.
 let sum = 0;
-for (const f of await readdir(OUT)) {
+for (const f of await readdir(OUT, { recursive: true })) {
   const { size } = await stat(`${OUT}/${f}`);
   sum += size;
   console.log(f.padEnd(28), (size / 1e6).toFixed(2), 'MB');

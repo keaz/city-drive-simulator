@@ -1,7 +1,7 @@
 import { clamp } from '../core/rng.ts';
 import type { Controls } from './physics.ts';
 
-export type Action = 'camera' | 'reset' | 'pause' | 'night' | 'mute' | 'again' | 'next';
+export type Action = 'camera' | 'reset' | 'pause' | 'night' | 'mute' | 'again' | 'next' | 'horn';
 const ACTIONS: Record<string, Action> = {
   KeyC: 'camera',
   KeyR: 'reset',
@@ -11,13 +11,14 @@ const ACTIONS: Record<string, Action> = {
   KeyM: 'mute',
   Enter: 'again',
   KeyJ: 'next',
+  KeyH: 'horn',
 };
 
 /** Arrow keys, WASD, gamepad or on-screen pads, all turned into smooth pedal and wheel values. */
 export class Input {
   readonly controls: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: false };
   private readonly down = new Set<string>();
-  readonly touch = { left: false, right: false, gas: false, brake: false, hand: false };
+  readonly touch = { left: false, right: false, gas: false, brake: false, hand: false, horn: false };
   private padButtons: boolean[] = [];
   lookBack = false;
   horn = false;
@@ -48,7 +49,7 @@ export class Input {
     let steer = (this.any('ArrowLeft', 'KeyA') || t.left ? 1 : 0) - (this.any('ArrowRight', 'KeyD') || t.right ? 1 : 0);
     let hand = this.any('Space') || t.hand;
     this.lookBack = this.any('KeyB');
-    this.horn = this.any('KeyH');
+    this.horn = this.any('KeyH') || t.horn;
     let analog = false;
     const pad = navigator.getGamepads?.().find((g) => g?.connected);
     if (pad) {
@@ -63,7 +64,7 @@ export class Input {
       hand ||= b(0) > 0.5;
       this.lookBack ||= b(5) > 0.5;
       this.horn ||= b(10) > 0.5;
-      const actions: Record<number, Action> = { 3: 'camera', 1: 'reset', 2: 'again', 4: 'next', 9: 'pause', 8: 'night' };
+      const actions: Record<number, Action> = { 3: 'camera', 1: 'reset', 2: 'again', 4: 'next', 9: 'pause', 8: 'night', 10: 'horn' };
       for (const [i, a] of Object.entries(actions)) {
         const on = b(Number(i)) > 0.5;
         if (on && !this.padButtons[Number(i)]) this.onAction(a);

@@ -1,12 +1,12 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { GLASS, lit } from '../core/lit.ts';
 import { CAST, type Cast } from '../core/shadows.ts';
 import { underAt, underMesh } from '../traffic/carModels.ts';
 import { Dashboard } from './dashboard.ts';
+import { loadModel } from './model.ts';
 import { NameBadge } from './nameBadge.ts';
-import { CAR, type CarPhysics } from './physics.ts';
+import type { CarPhysics } from './physics.ts';
+import { Ride, type Signals } from './ride.ts';
 
 /** Model middle to centre of mass. */
 const OFFSET_Z = -0.13;
@@ -53,17 +53,8 @@ export const RIMS: readonly Rims[] = [
   { id: 'gold', name: 'Gold', main: 0xb98a2c, rough: 0.28, metal: 0.9, price: 500 },
 ];
 
-interface Wheel {
-  pivot: THREE.Group;
-  spin: THREE.Group;
-}
-
-/** The car you drive: a detailed model with working wheels, suspension, lights and dashboard. */
-export class PlayerCar {
-  /** Sits on the ground below the centre of mass. */
-  readonly root = new THREE.Group();
-  readonly body = new THREE.Group();
-  private readonly wheels: Wheel[] = [];
+/** The sports car: a detailed model with working wheels, suspension, lights and dashboard. */
+export class PlayerCar extends Ride {
   private steering: THREE.Object3D | null = null;
   private readonly steeringRest = new THREE.Quaternion();
   private readonly brakeLights: Lamp[] = [];
@@ -71,23 +62,16 @@ export class PlayerCar {
   private readonly signals: Lamp[] = [];
   private readonly paints: THREE.ShaderMaterial[][] = [[], []];
   private readonly rims: THREE.ShaderMaterial[] = [];
-  /** Meshes that make up the outside of the car. */
-  private readonly skin: THREE.Mesh[] = [];
   private readonly badge: NameBadge;
   readonly dashboard = new Dashboard();
-  readonly now = new THREE.Matrix4();
-  readonly before = new THREE.Matrix4();
 
   /** `mirror` is the live picture of the surroundings that paint and glass show. */
   static async load(mirror: { value: THREE.Texture }): Promise<PlayerCar> {
-    const loader = new GLTFLoader();
-    loader.setMeshoptDecoder(MeshoptDecoder);
-    const gltf = await loader.loadAsync(`${import.meta.env.BASE_URL}assets/car.glb`);
-    return new PlayerCar(gltf.scene, mirror);
+    return new PlayerCar(await loadModel('car.glb'), mirror);
   }
 
   private constructor(model: THREE.Group, mirror: { value: THREE.Texture }) {
-    this.root.add(this.body);
+    super();
     this.body.add(model);
     model.position.z = OFFSET_Z;
     model.updateMatrixWorld(true);
@@ -155,11 +139,7 @@ export class PlayerCar {
       if (axle.x < 0) axle.negate();
       const back = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.atan2(axle.z, axle.x));
       turned.premultiply(back);
-      const pivot = new THREE.Group();
-      const spin = new THREE.Group();
-      pivot.position.copy(at);
-      pivot.add(spin);
-      this.root.add(pivot);
+      const { pivot, spin } = this.wheel(at);
       const pad = node.children.find((c) => c.name.endsWith('BrakePad'));
       if (pad) {
         const hold = new THREE.Group();
@@ -171,7 +151,6 @@ export class PlayerCar {
       node.quaternion.copy(turned);
       node.scale.setScalar(1);
       spin.add(node);
-      this.wheels.push({ pivot, spin });
     }
     this.steering = model.getObjectByName('InteriorSteeringCylinder') ?? null;
     if (this.steering) this.steeringRest.copy(this.steering.quaternion);
@@ -194,49 +173,8 @@ export class PlayerCar {
       (m.uniforms['uMake']!.value as THREE.Vector3).set(r.rough, r.metal, 1);
     }
   }
-  /** The outside of the car as one shape, for the ghost in races. */
-  shell(): THREE.BufferGeometry {
-    this.root.updateMatrixWorld(true);
-    const back = this.root.matrixWorld.clone().invert();
-    const at = new THREE.Matrix4();
-    const turned = new THREE.Matrix3();
-    const v = new THREE.Vector3();
-    const pos: number[] = [];
-    const normal: number[] = [];
-    const index: number[] = [];
-    for (const m of this.skin) {
-      const g = m.geometry as THREE.BufferGeometry;
-      const [p, n] = [g.getAttribute('position'), g.getAttribute('normal')];
-      const base = pos.length / 3;
-      at.multiplyMatrices(back, m.matrixWorld);
-      turned.getNormalMatrix(at);
-      for (let i = 0; i < p.count; i++) {
-        v.fromBufferAttribute(p, i).applyMatrix4(at);
-        pos.push(v.x, v.y, v.z);
-        v.fromBufferAttribute(n, i).applyMatrix3(turned).normalize();
-        normal.push(v.x, v.y, v.z);
-      }
-      for (let i = 0; i < g.index!.count; i++) index.push(base + g.index!.getX(i));
-    }
-    const out = new THREE.BufferGeometry();
-    out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    out.setAttribute('normal', new THREE.Float32BufferAttribute(normal, 3));
-    out.setIndex(index);
-    return out;
-  }
 
-  sync(p: CarPhysics, night: number, indicator: number, time: number): void {
-    this.before.copy(this.now);
-    this.root.position.set(p.x, 0, p.z);
-    this.root.rotation.y = p.yaw;
-    this.body.position.y = p.heave;
-    this.body.rotation.set(p.pitch, 0, -p.roll);
-    this.wheels.forEach((w, i) => {
-      const s = p.wheels[i]!;
-      w.pivot.position.y = CAR.radius + s.ground;
-      w.pivot.rotation.y = i < 2 ? p.steer : 0;
-      w.spin.rotation.x = s.angle % (Math.PI * 2);
-    });
+  override sync(p: CarPhysics, { night, indicator, time }: Signals): void {
     if (this.steering) {
       // Turns about its own column.
       this.steering.quaternion.copy(this.steeringRest).multiply(turn.setFromAxisAngle(COLUMN, -p.steer * 5.5));
@@ -246,8 +184,7 @@ export class PlayerCar {
     shine(this.headLights, 2.5 + 14 * night);
     const blink = indicator !== 0 && time % 0.8 < 0.42;
     shine(this.signals, blink ? 12 : 0.02);
-    this.root.updateMatrixWorld();
-    this.now.copy(this.root.matrixWorld);
+    this.pose(p);
   }
 }
 

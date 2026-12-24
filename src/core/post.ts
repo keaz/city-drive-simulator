@@ -61,6 +61,8 @@ export class Post {
   options: PostOptions;
   /** Skip blur and blending for one frame after the camera jumps. */
   cut = true;
+  /** Half the size of the box in which everything moves along with the player's vehicle, m. */
+  readonly box = new THREE.Vector3(1.35, 1.6, 2.6);
 
   constructor(renderer: THREE.WebGLRenderer, options: PostOptions) {
     this.renderer = renderer;
@@ -75,7 +77,7 @@ export class Post {
       uPrevViewProj: { value: this.prevViewProj },
       uCarInv: { value: new THREE.Matrix4() },
       uCarPrev: { value: new THREE.Matrix4() },
-      uCarHalf: { value: new THREE.Vector3(1.35, 1.6, 2.6) },
+      uCarHalf: { value: this.box },
     };
 
     this.ao = make(

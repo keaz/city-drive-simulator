@@ -54,6 +54,7 @@ export class Ghost {
     }
     if (this.best.length && !this.ready) {
       this.ready = true;
+      this.mesh.geometry.dispose();
       this.mesh.geometry = this.shape();
     }
     this.show(0);
@@ -76,6 +77,10 @@ export class Ghost {
   }
   hide(): void {
     this.mesh.visible = false;
+  }
+  /** Another vehicle: its shape is put together before the next race. */
+  renew(): void {
+    this.ready = false;
   }
   /** This run was the best: it becomes the ghost. */
   keep(): void {

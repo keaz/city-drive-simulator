@@ -24,11 +24,15 @@ import { JobPanel } from './ui/jobPanel.ts';
 import { loadSettings, Menu, type Quality } from './ui/menu.ts';
 import { CarCamera } from './vehicle/camera.ts';
 import { TyreEffects } from './vehicle/effects.ts';
+import { Fleet } from './vehicle/fleet.ts';
 import { Input } from './vehicle/input.ts';
 import { CarPhysics } from './vehicle/physics.ts';
 import { PAINTS, PlayerCar } from './vehicle/playerCar.ts';
+import type { Signals } from './vehicle/ride.ts';
+import { vehicleOf } from './vehicle/vehicles.ts';
+import { beacon } from './vehicle/workVehicle.ts';
 import { buildCity, type City } from './world/city.ts';
-import { boxPoints, overlap, overlapPost } from './world/colliders.ts';
+import { boxPoints, outline, overlap, overlapPost } from './world/colliders.ts';
 import { at, type Piece } from './world/lanes.ts';
 import { groundHeight } from './world/layout.ts';
 
@@ -95,7 +99,7 @@ async function start(): Promise<void> {
   const camera = new THREE.PerspectiveCamera(50, 1, 0.2, 4000);
   camera.layers.enable(SMALL);
 
-  // Pictures and the car load while the city is built.
+  // Pictures and the vehicle load while the city is built.
   let parts = 0;
   const step = <T,>(v: T): T => {
     parts++;
@@ -110,17 +114,22 @@ async function start(): Promise<void> {
   let level = LEVELS[settings.quality];
   const sky = new Sky();
   const live = new Reflections(renderer, scene, 256);
-  const [player, city] = await Promise.all([
-    PlayerCar.load(live.uniform).then(step),
+  const fleet = new Fleet(live.uniform);
+  const [, city] = await Promise.all([
+    fleet.show(vehicleOf(progress.vehicle)).then(step),
     buildCity(Math.min(16, renderer.capabilities.getMaxAnisotropy()), pause).then(step),
   ]);
-  scene.add(sky.dome, city.group, player.root);
-  garage.onLook = (paint, rims) => {
-    player.setPaint(paint);
-    player.setRims(rims);
+  scene.add(sky.dome, city.group, fleet.group);
+  /** Paint and wheels are for the sports car; it gets them whenever it is taken out. */
+  const dress = (): void => {
+    if (!(fleet.ride instanceof PlayerCar)) return;
+    fleet.ride.setPaint(garage.look.paint);
+    fleet.ride.setRims(garage.look.rims);
   };
+  garage.onLook = dress;
+  garage.onVehicle = (v) => fleet.show(v);
   garage.onPaint = (i) => menu.set('paint', i);
-  garage.refresh();
+  dress();
   await pause();
   const traffic = new Traffic(city.street.pieces, city.layout, city.street.parking);
   scene.add(traffic.group);
@@ -131,13 +140,14 @@ async function start(): Promise<void> {
   await pause();
   const bake = new Bake(renderer, city.plan, city.area, 256);
 
-  const car = new CarPhysics();
+  const car = new CarPhysics(fleet.vehicle.spec);
   car.ground = (x, z) => groundHeight(city.layout, x, z);
   const tyres = new TyreEffects();
   scene.add(tyres.group);
   const input = new Input();
   const view = new CarCamera(camera, canvas);
   view.blocked = (x, z) => city.colliders.solid(x, z);
+  view.touches = (x, z) => city.colliders.touches(boxPoints(x, z, 0, 0.6, 0.6));
   const hud = new Hud(ui, city.layout);
   const sound = new Sound();
   const middle = new THREE.Vector3();
@@ -177,7 +187,7 @@ async function start(): Promise<void> {
 
   const net = new Net(city.street.pieces);
   const markers = new Markers();
-  const ghost = new Ghost(() => player.shell(), storage());
+  const ghost = new Ghost(() => fleet.ride.shell(), storage());
   scene.add(markers.group, ghost.mesh);
   const jobs = new Jobs({
     list: planJobs(net, city.shops, city.street.bays, city.street.parking, spot(home, home.len * 0.55)),
@@ -242,14 +252,67 @@ async function start(): Promise<void> {
   traffic.update(0.016, time, car, facing.set(0, 0, 0), events, true);
   shadows.add(scene);
 
+  /** What the lamps of the vehicle show. A lorry flashes while it backs up or stands at work, and everything that can flash does so in the garage. */
+  let still = 0;
+  const signals = (show = false): Signals => {
+    const bend = input.controls.steer;
+    const { siren } = fleet.vehicle;
+    const flash = show || (siren ? traffic.siren : car.gear < 0 || still > 1.5);
+    const now = show ? performance.now() / 1000 : time;
+    const { uSiren, uSirenTurn, uSirenA, uSirenB, uNight } = shared;
+    uSiren.value.w = 0;
+    if (siren && flash) {
+      const turn = beacon(now);
+      const [up, ahead] = siren.at;
+      uSiren.value.set(car.x + Math.sin(car.yaw) * ahead, up, car.z + Math.cos(car.yaw) * ahead, 60 * uNight.value);
+      uSirenTurn.value.set(Math.sin(car.yaw + turn), Math.cos(car.yaw + turn));
+      uSirenA.value.set(siren.lamps[0]);
+      uSirenB.value.set(siren.lamps[1]);
+    }
+    return { night: uNight.value, indicator: Math.abs(bend) > 0.4 && car.speed < 14 ? Math.sign(bend) : 0, flash, time: now };
+  };
+  // --- Another vehicle.
+  const hornPad = touchPads(input);
+  /** Sets everything up for the size and the strengths of the vehicle that stands in the street. */
+  const fit = (): void => {
+    const v = fleet.vehicle;
+    const { half, long, mid } = v.spec.shape;
+    car.fit(v.spec);
+    view.fit(v);
+    jobs.fit(v);
+    ghost.renew();
+    post.box.set(half + 0.3, v.height + 0.4, long + mid + 0.33);
+    tyres.lift();
+    traffic.setSiren(false);
+    sound.fit(v);
+    hornPad.textContent = v.siren ? 'Siren' : 'Horn';
+    dress();
+  };
+  fleet.prepare = async (ride) => {
+    shadows.add(ride.root);
+    renderer.setRenderTarget(post.scene);
+    await renderer.compileAsync(ride.root, camera, scene);
+  };
+  // No swap in the middle of a job, or while its result is on the screen.
+  fleet.busy = () => !!jobs.run || (!menu.open && jobs.last !== null);
+  fleet.onSwap = () => {
+    fit();
+    // A longer one may not fit where the last one stood.
+    if (traffic.touches(car) || city.colliders.touches(outline(car, car.spec.shape))) recover();
+    fleet.ride.sync(car, signals());
+    post.cut = fresh = true;
+  };
+  fit();
+
   menu.onChange = (s, what) => {
-    if (what === 'paint') player.setPaint(PAINTS[s.paint]!);
+    if (what === 'paint' && fleet.ride instanceof PlayerCar) fleet.ride.setPaint(PAINTS[s.paint]!);
     if (what === 'night') relight();
     if (what === 'traffic') crowd();
     if (what === 'quality') applyLevel();
   };
   const listJobs = (): void => jobList.fill(jobs.list, jobs.wanted);
   menu.onPage = (p) => {
+    garage.busy = !!jobs.run;
     garage.reset();
     if (p === 'jobs') listJobs();
     if (p === 'garage' && begun) view.face(car);
@@ -260,6 +323,7 @@ async function start(): Promise<void> {
     const first = !begun;
     document.body.classList.toggle('playing', on);
     menu.show(!on, begun, !!jobs.run);
+    garage.busy = !!jobs.run;
     garage.reset();
     if (on) {
       sound.start();
@@ -301,7 +365,7 @@ async function start(): Promise<void> {
     }
     if (menu.open) return;
     if (a === 'camera') {
-      const names = { chase: 'Chase camera', far: 'Far camera', bonnet: 'Bonnet camera', cockpit: 'Cockpit camera' };
+      const names = { chase: 'Chase camera', far: 'Far camera', bonnet: 'Front camera', cockpit: 'Cockpit camera' };
       hud.toast(names[view.next()]);
       post.cut = fresh = true;
     } else if (a === 'reset') {
@@ -309,20 +373,21 @@ async function start(): Promise<void> {
     } else if (a === 'again') {
       if (jobs.ended) jobs.again();
     } else if (a === 'next') jobs.next();
-    else if (a === 'night') menu.set('night', !settings.night);
+    else if (a === 'horn') {
+      if (!fleet.vehicle.siren) return;
+      traffic.setSiren(!traffic.siren);
+      hud.toast(traffic.siren ? 'Siren on: the others make room in the middle' : 'Siren off');
+    } else if (a === 'night') menu.set('night', !settings.night);
     else if (a === 'mute') {
       sound.setMuted(!sound.muted);
       hud.toast(sound.muted ? 'Sound off' : 'Sound on');
     }
   };
-  touchPads(input);
-
   const walls = (): void => {
+    const { shape } = car.spec;
     for (let pass = 0; pass < 2; pass++) {
-      const cx = car.x + Math.sin(car.yaw) * 0.1;
-      const cz = car.z + Math.cos(car.yaw) * 0.1;
-      const me = boxPoints(cx, cz, car.yaw, 1.05, 2.17);
-      for (const c of city.colliders.near(cx, cz, 3.2)) {
+      const me = outline(car, shape);
+      for (const c of city.colliders.near(car.x, car.z, shape.long + 1.1)) {
         const h = c.kind === 'poly' ? overlap(me, c.points) : overlapPost(me, c.x, c.z, c.r);
         if (!h) continue;
         car.x += h.nx * h.depth;
@@ -385,30 +450,37 @@ async function start(): Promise<void> {
         car.update(dt, jobs.held ? { throttle: 0, brake: 0, steer: input.controls.steer, handbrake: true } : input.controls);
         walls();
         tyres.update(dt, car);
+        still = car.speed < 0.3 ? still + dt : 0;
       }
       camera.getWorldDirection(facing);
       traffic.update(dt, time, car, facing, events);
       if (begun) jobs.update(dt, time);
-      const bend = input.controls.steer;
-      player.sync(car, shared.uNight.value, Math.abs(bend) > 0.4 && car.speed < 14 ? Math.sign(bend) : 0, time);
-      if (view.view === 'cockpit') player.dashboard.update(car);
-      sound.update(car, input.horn, view.view === 'cockpit');
+      fleet.ride.sync(car, signals());
+      if (view.view === 'cockpit' && fleet.ride instanceof PlayerCar) fleet.ride.dashboard.update(car);
+      sound.update(car, { horn: input.horn && !fleet.vehicle.siren, siren: traffic.siren, inside: view.view === 'cockpit' });
       hud.update(dt, car, traffic.positions(), jobs.marks());
     }
     // Behind the garage page the camera goes round the car.
     view.orbit = !begun || (menu.open && menu.page === 'garage');
     view.bay = jobs.run?.job.kind === 'parking' ? jobs.run.job.bay : null;
-    view.update(paused && !view.orbit ? 0.0001 : dt, car, input.lookBack, time, player.body);
-    if (paused && view.orbit) traffic.show(time, car, camera.getWorldDirection(facing), 9);
+    view.update(paused && !view.orbit ? 0.0001 : dt, car, input.lookBack, time, fleet.ride.body);
+    if (paused && view.orbit) {
+      traffic.show(time, car, camera.getWorldDirection(facing), view.room);
+      fleet.ride.sync(car, signals(true));
+    }
     (beacons.material as THREE.ShaderMaterial).uniforms['uOn']!.value = time % 1.6 < 0.9 ? 1 : 0;
     shared.uHeadDir.value.set(Math.sin(car.yaw), 0, Math.cos(car.yaw));
-    shared.uHeadPos.value.set(car.x, 0.66, car.z).addScaledVector(shared.uHeadDir.value, 2.05);
+    const { shape } = car.spec;
+    const taller = fleet.vehicle.height - 1.2;
+    shared.uHeadPos.value.set(car.x, 0.66 + taller * 0.15, car.z).addScaledVector(shared.uHeadDir.value, shape.long + shape.mid - 0.22);
     shared.uEye.value.copy(camera.position);
     city.street.update(time, camera.position.x, camera.position.z);
     shadows.update(camera, fresh);
-    live.update(middle.set(car.x, 0.95 + car.heave, car.z), [player.root, tyres.group], level.pace, fresh);
+    live.update(middle.set(car.x, 0.95 + taller * 0.4 + car.heave, car.z), [fleet.ride.root, tyres.group], level.pace, fresh);
     fresh = false;
-    post.render(scene, camera, dt, { now: player.now, before: player.before });
+    // While everything stands still behind the menu, the vehicle is not blurred by its last movement.
+    const { now, before } = fleet.ride;
+    post.render(scene, camera, dt, { now, before: paused ? now : before });
   };
 
   // All shaders are compiled side by side, then everything is drawn once behind the menu.
@@ -454,7 +526,7 @@ async function start(): Promise<void> {
   menu.ready();
   document.body.classList.add('ready');
   requestAnimationFrame(frame);
-  if (import.meta.env.DEV) Object.assign(window, { sim: { THREE, renderer, scene, camera, sky, shadows, bake, shared, city, player, car, traffic, view, input, post, play, tick, menu, place, relight, live, settings, jobs, progress, garage } });
+  if (import.meta.env.DEV) Object.assign(window, { sim: { THREE, renderer, scene, camera, sky, shadows, bake, shared, city, fleet, car, traffic, view, input, post, play, tick, menu, place, relight, live, settings, jobs, progress, garage } });
 }
 
 /** Blinking red lamps on the tallest roofs. */
@@ -472,11 +544,11 @@ function buildBeacons(city: City): THREE.Points {
 }
 
 /** On-screen buttons for phones and tablets. */
-function touchPads(input: Input): void {
+function touchPads(input: Input): HTMLElement {
   const box = el('div', 'pads');
   const left = el('div');
   const right = el('div');
-  const pad = (parent: HTMLElement, key: keyof Input['touch'], label: string, text: string, cls = ''): void => {
+  const pad = (parent: HTMLElement, key: keyof Input['touch'], label: string, text: string, cls = ''): HTMLElement => {
     const b = el('button', cls, text);
     b.setAttribute('aria-label', label);
     const set = (on: boolean) => (e: Event): void => {
@@ -486,6 +558,7 @@ function touchPads(input: Input): void {
     b.addEventListener('pointerdown', set(true));
     for (const n of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(n, set(false));
     parent.append(b);
+    return b;
   };
   pad(left, 'left', 'Steer left', '◀');
   pad(left, 'right', 'Steer right', '▶');
@@ -501,9 +574,12 @@ function touchPads(input: Input): void {
   };
   tap('pause', 'Pause', 'II');
   tap('camera', 'Change camera', 'View');
+  const horn = pad(top, 'horn', 'Horn or siren', 'Horn', 'small');
+  horn.addEventListener('pointerdown', () => input.onAction('horn'));
   box.append(left, right, top);
   ui.append(box);
   addEventListener('touchstart', () => document.body.classList.add('touch'), { once: true, passive: true });
+  return horn;
 }
 
 start().catch((e: unknown) => {

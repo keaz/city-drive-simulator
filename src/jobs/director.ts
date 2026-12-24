@@ -3,12 +3,13 @@ import { COLOURS } from '../ui/icons.ts';
 import { JobPanel, type Task } from '../ui/jobPanel.ts';
 import type { Traffic } from '../traffic/traffic.ts';
 import type { CarPhysics } from '../vehicle/physics.ts';
+import type { Vehicle } from '../vehicle/vehicles.ts';
 import type { Ghost } from './ghost.ts';
 import type { Markers, Scene } from './markers.ts';
-import { clock, type Job, thousands } from './plan.ts';
+import { clock, fitJob, type Job, thousands } from './plan.ts';
 import type { Progress } from './progress.ts';
 import { type Net, spot, type Spot, type Track } from './route.ts';
-import { inBay, inRing, type Note, RING, Run } from './run.ts';
+import { inBay, inRing, type Note, Run } from './run.ts';
 import { Skills } from './skills.ts';
 
 /** A dot on the map. `pin` keeps it at the edge when it is too far away. */
@@ -16,7 +17,7 @@ export interface Mark {
   x: number;
   z: number;
   colour: string;
-  /** All stars are won: drawn as an empty ring. */
+  /** All stars are won, or the vehicle is too long: drawn as an empty ring. */
   done: boolean;
   pin: boolean;
 }
@@ -42,7 +43,8 @@ const SIGHT = 420;
 
 /** Connects the rules of the jobs with the car, the traffic, the sound and the screen. */
 export class Jobs {
-  readonly list: readonly Job[];
+  /** All jobs, with the times and the pay for the present vehicle. */
+  list: readonly Job[];
   readonly net: Net;
   private readonly p: Parts;
   private readonly skills = new Skills();
@@ -71,6 +73,17 @@ export class Jobs {
     parts.panel.onNext = () => this.next();
     parts.progress.onChange = () => this.purse();
     this.purse();
+  }
+  /** Another vehicle: every job is made to fit it, and the way to the chosen one stays. */
+  fit(v: Vehicle): void {
+    const { goal } = this;
+    this.list = this.p.list.map((j) => fitJob(j, v));
+    this.goal = this.list.find((j) => j.fits && j.id === goal?.id) ?? null;
+    this.skills.clean = v.clean;
+    this.skills.reset(this.p.car.odometer);
+    this.track = null;
+    this.waited = 0;
+    this.dismiss();
   }
   private purse(): void {
     const { coins, level, stars, missing } = this.p.progress;
@@ -108,7 +121,7 @@ export class Jobs {
       traffic.clearNear(job.start.x, job.start.z, 26);
     }
     if (job.kind === 'parking') traffic.tidy(job.bay.x, job.bay.z, 24);
-    if (job.kind === 'race') ghost.begin(job.id);
+    if (job.kind === 'race') ghost.begin(job.key);
     panel.close();
     this.count = counts ? 3 : 0;
     if (!counts) this.p.sound.play('go');
@@ -147,8 +160,8 @@ export class Jobs {
   /** The nearest job with stars left to win, new ones first; with a job already chosen, the one after it. */
   private other(): Job | null {
     const { car, progress } = this.p;
-    const far = (j: Job): number => Math.hypot(j.start.x - car.x, j.start.z - car.z) + (progress.best(j.id) ? 5000 : 0);
-    const open = this.list.filter((j) => progress.open(j) && (progress.best(j.id)?.stars ?? 0) < 3 && j !== this.last).sort((a, b) => far(a) - far(b));
+    const far = (j: Job): number => Math.hypot(j.start.x - car.x, j.start.z - car.z) + (progress.starsOf(j.id) ? 5000 : 0);
+    const open = this.list.filter((j) => j.fits && progress.open(j) && progress.starsOf(j.id) < 3 && j !== this.last).sort((a, b) => far(a) - far(b));
     return open[(this.goal ? open.indexOf(this.goal) + 1 : 0) % open.length] ?? null;
   }
   /** Shows the way to another job. */
@@ -166,7 +179,7 @@ export class Jobs {
     const { job } = run;
     const r = run.result!;
     const { level: before } = progress;
-    const first = !progress.best(job.id);
+    const first = !progress.best(job.key);
     const reward = progress.finish(job, r);
     if (job.kind === 'race' && reward.record) ghost.keep();
     this.stop();
@@ -230,8 +243,8 @@ export class Jobs {
     if (!inside) this.armed = true;
     if (near && this.armed && (inside || (!this.over && best < 24 && car.speed < 10))) {
       this.over = null;
-      this.waited = inside && car.speed < 0.8 ? this.waited + dt : 0;
-      panel.offer(near, progress.best(near.id), inside, this.waited / WAIT);
+      this.waited = inside && near.fits && car.speed < 0.8 ? this.waited + dt : 0;
+      panel.offer(near, progress.starsOf(near.id), progress.best(near.key), inside, this.waited / WAIT);
       if (this.waited >= WAIT) {
         this.begin(near, false);
         return;
@@ -240,10 +253,10 @@ export class Jobs {
       this.waited = 0;
       if (!this.over) panel.close();
     }
-    if (this.goal && best < RING && near === this.goal) this.goal = null;
+    if (this.goal && inside && near === this.goal) this.goal = null;
 
     const here = this.net.locate(car.x, car.z, car.yaw).piece;
-    for (const e of this.skills.step(dt, car, traffic.positions(), here, time)) {
+    for (const e of this.skills.step(dt, car, traffic.positions(), here, time, traffic.siren)) {
       progress.earn(e.coins);
       panel.tip(e.text, e.coins);
       if (e.coins) sound.play('coin');
@@ -316,8 +329,8 @@ export class Jobs {
       for (const j of this.list) {
         const d = Math.hypot(j.start.x - car.x, j.start.z - car.z);
         if (d > SIGHT || !progress.open(j)) continue;
-        const won = progress.best(j.id)?.stars === 3 && j !== this.goal;
-        scene.rings.push({ ...j.start, kind: j.kind, strength: (won ? 0.45 : 1) * Math.min(1, (SIGHT - d) / 80), fill: d < RING ? this.waited / WAIT : 0 });
+        const dim = !j.fits || (progress.starsOf(j.id) === 3 && j !== this.goal);
+        scene.rings.push({ ...j.start, kind: j.kind, strength: (dim ? 0.45 : 1) * Math.min(1, (SIGHT - d) / 80), fill: inRing(car, j.start) ? this.waited / WAIT : 0 });
       }
     else if (run.job.kind === 'delivery') {
       const d = run.job.drops[run.next]?.spot;
@@ -340,7 +353,7 @@ export class Jobs {
       if (at) marks.push({ x: at.x, z: at.z, colour: COLOURS[run.job.kind], done: false, pin: true });
     } else
       for (const j of this.list)
-        if (this.p.progress.open(j)) marks.push({ x: j.start.x, z: j.start.z, colour: COLOURS[j.kind], done: this.p.progress.best(j.id)?.stars === 3, pin: j === this.goal });
+        if (this.p.progress.open(j)) marks.push({ x: j.start.x, z: j.start.z, colour: COLOURS[j.kind], done: !j.fits || this.p.progress.starsOf(j.id) === 3, pin: j === this.goal });
     const kind = run?.job.kind ?? this.goal?.kind;
     return { marks, way: track && kind ? { points: track.points, from: this.along, colour: COLOURS[kind] } : null };
   }

@@ -81,9 +81,9 @@ export class Menu {
        <div><dt>Space</dt><dd>Handbrake</dd></div>
        <div><dt>C</dt><dd>Change camera</dd></div>
        <div><dt>B</dt><dd>Look behind</dd></div>
-       <div><dt>H</dt><dd>Horn</dd></div>
+       <div><dt>H</dt><dd>Horn, or siren on and off</dd></div>
        <div><dt>N</dt><dd>Day or night</dd></div>
-       <div><dt>R</dt><dd>Put the car back on the road</dd></div>
+       <div><dt>R</dt><dd>Put the vehicle back on the road</dd></div>
        <div><dt>J</dt><dd>Show the way to the next job</dd></div>
        <div><dt>Enter</dt><dd>Try the same job again</dd></div>
        <div><dt>M</dt><dd>Sound on or off</dd></div>
@@ -94,7 +94,7 @@ export class Menu {
       el(
         'p',
         'credits',
-        `Car model by Eric Chadwick, <a href="https://github.com/KhronosGroup/glTF-Sample-Assets" target="_blank" rel="noopener">Khronos CarConcept</a>, © Darmstadt Graphics Group GmbH, <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>, recoloured. Sky and surfaces: Poly Haven, CC0.`,
+        `Sports car by Eric Chadwick, <a href="https://github.com/KhronosGroup/glTF-Sample-Assets" target="_blank" rel="noopener">Khronos CarConcept</a>, © Darmstadt Graphics Group GmbH, recoloured. The other vehicles by Comrade1280, <a href="https://sketchfab.com/3d-models/generic-civil-service-vehicles-pack-8ff2a13f30914932a70c7950cfa58465" target="_blank" rel="noopener">Generic civil service vehicles pack</a>, mirrored and with new light. Both <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>, with a name added. Sky and surfaces: Poly Haven, CC0.`,
       ),
     );
     this.root.append(panel);

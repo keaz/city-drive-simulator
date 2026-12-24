@@ -60,6 +60,22 @@ h1 { font-size: clamp(44px, 6vw, 68px); font-weight: 700; letter-spacing: -0.035
 .job:hover em, .job[aria-pressed='true'] em { color: var(--amber); }
 .later { display: flex; align-items: center; gap: 12px; padding: 7px 6px; font-size: 14px; color: var(--dim); }
 .later .lock { margin: 0 6px 0 8px; }
+.deal { display: flex; align-items: center; gap: 14px; min-height: 76px; }
+.deal div { flex: 1; }
+.deal h2 { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.2; }
+.deal p { font-size: 15px; line-height: 1.35; }
+.deal small { font-size: 13px; color: var(--dim); }
+.rides { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0 20px; }
+.ride { position: relative; padding: 4px 6px 7px; border-radius: 8px; background: var(--glass); font-size: 13px; line-height: 1.2; color: var(--dim); }
+.ride img { display: block; width: 100%; height: auto; margin-bottom: 1px; }
+.ride em { position: absolute; top: 5px; right: 6px; display: none; align-items: center; gap: 2px; font-style: normal; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink); }
+.ride em .lock { width: 13px; height: 13px; }
+.ride.locked em { display: flex; }
+.ride.locked img { opacity: 0.72; }
+.ride:hover:not(:disabled), .ride[aria-pressed='true'] { color: var(--ink); background: rgb(255 255 255 / 0.16); }
+.ride[aria-pressed='true'] { box-shadow: 0 0 0 2px var(--amber); font-weight: 600; }
+.ride:disabled { cursor: default; opacity: 0.5; }
+.job:disabled { cursor: default; opacity: 0.55; background: none; }
 .garage .top { align-items: start; margin-bottom: 16px; }
 .garage .top > span { padding-top: 6px; }
 .garage .top .swatches { flex: 1; }

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { clamp, Rng } from '../core/rng.ts';
 import { shared } from '../core/light.ts';
 import { GLOW, plain } from '../core/lit.ts';
-import { boxPoints, overlap } from '../world/colliders.ts';
+import { boxPoints, outline, overlap } from '../world/colliders.ts';
 import type { ParkedSpot } from '../world/furniture.ts';
 import { at, signal, type Piece } from '../world/lanes.ts';
 import { STOP_LINE, type CityLayout } from '../world/layout.ts';
@@ -58,6 +58,9 @@ interface Car {
   stunned: number;
   waiting: number;
   braking: boolean;
+  /** Metres to the left of the lane's middle, making room for a siren, and the turn of the car on its way there. */
+  aside: number;
+  veer: number;
 }
 
 const MAX = 90;
@@ -107,6 +110,11 @@ export class Traffic {
   private readonly rng = new Rng(12);
   private born = 0;
   target = 64;
+  /** The player's siren is on. */
+  siren = false;
+  /** Seconds for which everybody still makes room: a siren that stands about is no longer in a hurry. */
+  private rush = 0;
+  private from: CarPhysics | null = null;
 
   constructor(pieces: readonly Piece[], layout: CityLayout, parking: readonly ParkedSpot[]) {
     void layout;
@@ -210,7 +218,7 @@ export class Traffic {
         color: new THREE.Color(this.rng.pick(spec.colors)),
         v: l.limit * 0.6, accel: 0, crossing: false, t: 0,
         eager: this.rng.range(0.86, 1.12), spin: 0, x: p.x, z: p.z, yaw: Math.atan2(l.piece.fx, l.piece.fz), bend: 0,
-        ox: 0, oz: 0, oyaw: 0, pvx: 0, pvz: 0, pw: 0, stunned: 0, waiting: 0, braking: false,
+        ox: 0, oz: 0, oyaw: 0, pvx: 0, pvz: 0, pw: 0, stunned: 0, waiting: 0, braking: false, aside: 0, veer: 0,
       };
       this.cars.push(car);
       l.cars.push(car);
@@ -222,6 +230,12 @@ export class Traffic {
     for (const c of this.cars) c.lane.cars.length = 0;
     for (const l of this.lanes) l.cars.length = 0;
     this.cars.length = 0;
+  }
+
+  /** Does the player's vehicle stand in another car, parked or on the move? */
+  touches(p: CarPhysics): boolean {
+    const me = outline(p, p.spec.shape);
+    return [...this.cars, ...this.parked].some((c) => Math.hypot(c.x - p.x, c.z - p.z) < 12 && overlap(me, boxPoints(c.x, c.z, c.yaw, c.spec.width / 2, c.spec.length / 2)));
   }
 
   /** Clears the road around a point, so the player never starts inside a car. */
@@ -242,6 +256,37 @@ export class Traffic {
     this.cars.splice(this.cars.indexOf(c), 1);
     const i = c.lane.cars.indexOf(c);
     if (i >= 0) c.lane.cars.splice(i, 1);
+  }
+
+  setSiren(on: boolean): void {
+    this.siren = on;
+    this.rush = on ? 8 : 0;
+  }
+  /** How far to the left a car pulls over for the siren, m: away from the middle of its side of the road, or of a small street. */
+  private room(c: Car): number {
+    const p = this.from;
+    if (!p || (c.crossing && c.turn?.kind !== 'ahead')) return 0;
+    const { piece, index } = c.lane;
+    const [dx, dz] = [p.x - c.x, p.z - c.z];
+    const along = dx * piece.fx + dz * piece.fz; // negative while the siren comes from behind
+    const same = Math.sin(p.yaw) * piece.fx + Math.cos(p.yaw) * piece.fz;
+    const wide = piece.road.lanes.length > 1;
+    const near = same > 0.5 ? along > -65 && along < 7 : !wide && same < -0.5 && along > -7 && along < 65;
+    if (!near || Math.abs(dx * piece.lx + dz * piece.lz) > 8) return 0;
+    const half = c.spec.width / 2;
+    if (!wide) return 1.75 - half;
+    return index === 0 ? 1.95 - half : half - 1.5;
+  }
+  /** Is the siren on its way to the junction at the end of this street, from another side? */
+  private cutOff(p: Piece): boolean {
+    const u = this.from;
+    if (!u) return false;
+    const [hx, hz] = [Math.sin(u.yaw), Math.cos(u.yaw)];
+    if (hx * p.fx + hz * p.fz > 0.7) return false;
+    const mid = at(p, p.len + p.road.half, 0);
+    const [dx, dz] = [mid.x - u.x, mid.z - u.z];
+    const d = Math.hypot(dx, dz);
+    return d < 12 || (d < 75 && dx * hx + dz * hz > d * 0.6);
   }
 
   /** Free distance and speed of whatever is in front. */
@@ -279,13 +324,13 @@ export class Traffic {
     // The player, wherever they are: anything in the strip of road this car is about to use.
     const fx = Math.sin(c.yaw + c.bend * 0.6);
     const fz = Math.cos(c.yaw + c.bend * 0.6);
-    const dx = player.x - c.x;
-    const dz = player.z - c.z;
+    const me = player.spec.shape;
+    const dx = player.x + Math.sin(player.yaw) * me.mid - c.x;
+    const dz = player.z + Math.cos(player.yaw) * me.mid - c.z;
     const f = dx * fx + dz * fz;
     const side = Math.abs(dx * fz - dz * fx);
-    const turned = Math.abs(Math.sin(player.yaw - c.yaw));
-    const wide = c.spec.width / 2 + 1.0 + turned * 1.1 + 0.25;
-    if (f > 0 && f < 60 && side < wide) take(f - half - 2.2 + turned * 1.1, Math.max(0, player.vx * fx + player.vz * fz));
+    const [sin, cos] = [Math.abs(Math.sin(player.yaw - c.yaw)), Math.abs(Math.cos(player.yaw - c.yaw))];
+    if (f > 0 && f < 60 && side < c.spec.width / 2 + cos * me.half + sin * me.long + 0.2) take(f - half - cos * me.long - sin * me.half, Math.max(0, player.vx * fx + player.vz * fz));
     return [gap, speed];
   }
 
@@ -294,6 +339,7 @@ export class Traffic {
     const lamp = signal(p.to.i, p.to.j, p.dir, time);
     if (lamp === 'amber') return line < (c.v * c.v) / 6.5 - 1;
     if (lamp !== 'green' || !c.turn) return false;
+    if (line >= (c.v * c.v) / 6.5 - 1 && this.cutOff(p)) return false;
     if (line > 14) return true;
     // Never enter a junction that cannot be left again.
     const last = c.turn.to.cars[c.turn.to.cars.length - 1];
@@ -317,8 +363,11 @@ export class Traffic {
       if (d > 230 || (d > 45 && dx * view.x + dz * view.z < 0)) this.remove(c);
     }
     this.spawn(player.x, player.z, first, view);
+    if (this.siren) this.rush = player.speed > 2 ? 8 : Math.max(0, this.rush - dt);
+    this.from = this.rush > 0 ? player : null;
 
     for (const c of this.cars) {
+      const room = this.room(c);
       if (c.stunned > 0) {
         c.stunned -= dt;
         c.v = 0;
@@ -332,13 +381,14 @@ export class Traffic {
           const d = c.crossing ? 0 : Math.max(0, l.len - c.s - 2);
           want = Math.min(want, Math.sqrt(slow * slow + 2 * 1.9 * d));
         }
+        if (room) want *= 0.4;
         const dv = c.v - lead;
-        const near = 2.1 + Math.max(0, c.v * 1.15 + (c.v * dv) / (2 * Math.sqrt(1.7 * 2.6)));
+        const near = (room ? 1.1 : 2.1) + Math.max(0, c.v * 1.15 + (c.v * dv) / (2 * Math.sqrt(1.7 * 2.6)));
         const a = 1.9 * c.eager * (1 - Math.pow(c.v / Math.max(want, 0.5), 4) - Math.pow(near / Math.max(gap, 0.15), 2));
         c.accel += (clamp(a, -8.5, 2.2) - c.accel) * Math.min(1, dt * 9);
         c.v = Math.max(0, c.v + c.accel * dt);
         if (gap < 0.4) c.v = 0;
-        const blocked = c.v < 0.3 && Math.hypot(player.x - c.x, player.z - c.z) < 13 && gap < 6 && player.speed < 1;
+        const blocked = c.v < 0.3 && Math.hypot(player.x - c.x, player.z - c.z) < 11 + player.spec.shape.long && gap < 6 && player.speed < 1;
         const go = signal(l.piece.to.i, l.piece.to.j, l.piece.dir, time) === 'green' || l.len - c.s > 25;
         c.waiting = blocked && go ? c.waiting + dt : 0;
         if (c.waiting > 4.5) {
@@ -368,6 +418,11 @@ export class Traffic {
           c.t = c.s - c.lane.len;
         }
       }
+      // Over to the side for the siren. The way back into the lane takes some driving.
+      const rate = room ? Math.max(c.v * 0.28, 0.5) : Math.min(c.v * 0.12, 0.9);
+      const move = clamp(room - c.aside, -rate * dt, rate * dt);
+      c.aside += move;
+      c.veer += (Math.atan2(move / dt, Math.max(c.v, 2.6)) - c.veer) * Math.min(1, dt * 4);
       this.pose(c, dt);
     }
     this.hit(player, dt, events);
@@ -410,19 +465,22 @@ export class Traffic {
       c.oyaw = Math.atan2(Math.sin(c.oyaw), Math.cos(c.oyaw)) * k;
       if (Math.hypot(c.ox, c.oz) < 0.01) c.ox = c.oz = c.oyaw = 0;
     }
-    c.x = x + c.ox;
-    c.z = z + c.oz;
-    c.yaw = yaw + c.oyaw;
+    c.x = x + c.ox + Math.cos(yaw) * c.aside;
+    c.z = z + c.oz - Math.sin(yaw) * c.aside;
+    c.yaw = yaw + c.oyaw + c.veer;
   }
 
   /** Crashes between the player and other cars. Both get pushed. */
   private hit(p: CarPhysics, dt: number, events: TrafficEvents): void {
-    const me = (): ReturnType<typeof boxPoints> => boxPoints(p.x + Math.sin(p.yaw) * 0.1, p.z + Math.cos(p.yaw) * 0.1, p.yaw, 1.04, 2.16);
+    const { shape, mass } = p.spec;
+    const far = shape.long + 7;
     const push = (o: { x: number; z: number; yaw: number }, spec: ModelSpec, v: readonly [number, number], shove: (dx: number, dz: number, vx: number, vz: number, w: number) => void): void => {
-      if (Math.abs(o.x - p.x) > 9 || Math.abs(o.z - p.z) > 9) return;
-      const c = overlap(me(), boxPoints(o.x, o.z, o.yaw, spec.width / 2, spec.length / 2 - 0.05));
+      if (Math.abs(o.x - p.x) > far || Math.abs(o.z - p.z) > far) return;
+      const c = overlap(outline(p, shape), boxPoints(o.x, o.z, o.yaw, spec.width / 2, spec.length / 2 - 0.05));
       if (!c) return;
-      const share = spec.kind === 2 ? 0.95 : 0.6;
+      // The heavier one keeps going: a bus of the traffic weighs far more than the sports car, a fire truck more than any car.
+      const weight = spec.kind === 2 ? 29000 : 2300;
+      const share = weight / (weight + mass);
       p.x += c.nx * c.depth * share;
       p.z += c.nz * c.depth * share;
       const hard = p.impact(c.nx, c.nz, c.px, c.pz, v[0] * c.nx + v[1] * c.nz, share);
