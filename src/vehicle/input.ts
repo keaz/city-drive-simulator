@@ -1,7 +1,7 @@
 import { clamp } from '../core/rng.ts';
 import type { Controls } from './physics.ts';
 
-export type Action = 'camera' | 'reset' | 'pause' | 'night' | 'mute' | 'again' | 'next' | 'horn';
+export type Action = 'camera' | 'reset' | 'pause' | 'night' | 'mute' | 'again' | 'next' | 'horn' | 'lights';
 const ACTIONS: Record<string, Action> = {
   KeyC: 'camera',
   KeyR: 'reset',
@@ -12,6 +12,7 @@ const ACTIONS: Record<string, Action> = {
   Enter: 'again',
   KeyJ: 'next',
   KeyH: 'horn',
+  KeyL: 'lights',
 };
 
 /** Arrow keys, WASD, gamepad or on-screen pads, all turned into smooth pedal and wheel values. */
@@ -64,7 +65,7 @@ export class Input {
       hand ||= b(0) > 0.5;
       this.lookBack ||= b(5) > 0.5;
       this.horn ||= b(10) > 0.5;
-      const actions: Record<number, Action> = { 3: 'camera', 1: 'reset', 2: 'again', 4: 'next', 9: 'pause', 8: 'night', 10: 'horn' };
+      const actions: Record<number, Action> = { 3: 'camera', 1: 'reset', 2: 'again', 4: 'next', 9: 'pause', 8: 'night', 10: 'horn', 11: 'lights' };
       for (const [i, a] of Object.entries(actions)) {
         const on = b(Number(i)) > 0.5;
         if (on && !this.padButtons[Number(i)]) this.onAction(a);

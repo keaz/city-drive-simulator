@@ -170,6 +170,8 @@ kbd { font: inherit; font-size: 12px; font-weight: 600; opacity: 0.65; margin-le
 .pads button.small { font-size: 13px; width: 60px; height: 60px; align-self: end; }
 .pads .top { position: fixed; top: 14px; left: 50%; translate: -50% 0; }
 .pads .top button { width: 48px; height: 48px; }
+.pads .top .lights { position: absolute; top: calc(100% + 8px); right: 0; }
+.pads .top [aria-pressed='true'] { color: var(--amber); border-color: var(--amber); }
 .touch .toast { top: 74px; }
 .touch .map { bottom: auto; top: 14px; }
 .touch .dial { bottom: auto; top: 14px; width: 118px; }
@@ -225,4 +227,5 @@ kbd { font: inherit; font-size: 12px; font-weight: 600; opacity: 0.65; margin-le
   .pads button { width: 64px; height: 64px; font-size: 22px; }
   .pads button.small { width: 50px; height: 50px; }
   .pads .top { top: 146px; left: auto; right: 14px; translate: none; }
+  .pads .top .lights { position: fixed; top: auto; right: 12px; bottom: calc(max(18px, env(safe-area-inset-bottom)) + 76px); }
 }

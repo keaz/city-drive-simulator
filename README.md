@@ -23,7 +23,8 @@ result, so later starts take about a second. If the game does not run smoothly, 
 | Space | Handbrake |
 | C | Camera: chase, far, front, and cockpit in the sports car |
 | B | Look behind |
-| H | Horn. Police car, ambulance and fire truck: siren on and off |
+| H | Horn. Police car, ambulance and fire truck: siren with lights on and off |
+| L | The lights without the siren, on and off. With the siren on: both off |
 | N | Day or night |
 | R | Put the vehicle back on the road |
 | J | Show the way to the next job |

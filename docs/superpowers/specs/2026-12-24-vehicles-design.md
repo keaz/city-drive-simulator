@@ -34,7 +34,7 @@ that the same city and the same jobs stay interesting.
 - **Driving:** weight, power, grip, brakes, wheelbase, size, camera and engine sound are the vehicle's own. The ten pull
   away without wheel spin; only the sports car smokes its tyres. The cockpit camera is only for the sports car.
 - **Engine, tyres and brakes** from the garage count for every vehicle. Paints and wheels are for the sports car.
-- **Siren:** the horn key switches it on and off. Lamps flash, traffic makes room in the middle of the road and waits at
+- **Siren:** the horn key switches it on and off; L flashes the lights without it. Lamps flash, traffic makes room in the middle of the road and waits at
   junctions, and red lights do not count against a clean kilometre. After 8 seconds at a standstill everybody drives on.
 - **Jobs:** deliveries and races work with every vehicle. Their times are stretched to what it can do, measured by the
   test driver. Drift runs and parking need a vehicle that fits (sports car, taxi, postal van, road service truck, police

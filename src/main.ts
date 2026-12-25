@@ -254,10 +254,12 @@ async function start(): Promise<void> {
 
   /** What the lamps of the vehicle show. A lorry flashes while it backs up or stands at work, and everything that can flash does so in the garage. */
   let still = 0;
+  /** The siren lamps flash without the siren. */
+  let lights = false;
   const signals = (show = false): Signals => {
     const bend = input.controls.steer;
     const { siren } = fleet.vehicle;
-    const flash = show || (siren ? traffic.siren : car.gear < 0 || still > 1.5);
+    const flash = show || (siren ? traffic.siren || lights : car.gear < 0 || still > 1.5);
     const now = show ? performance.now() / 1000 : time;
     const { uSiren, uSirenTurn, uSirenA, uSirenB, uNight } = shared;
     uSiren.value.w = 0;
@@ -272,7 +274,13 @@ async function start(): Promise<void> {
     return { night: uNight.value, indicator: Math.abs(bend) > 0.4 && car.speed < 14 ? Math.sign(bend) : 0, flash, time: now };
   };
   // --- Another vehicle.
-  const hornPad = touchPads(input);
+  const { horn: hornPad, lights: lightsPad } = touchPads(input);
+  const emergency = (lamps: boolean, siren: boolean): void => {
+    lights = lamps;
+    traffic.setSiren(siren);
+    hornPad.setAttribute('aria-pressed', String(siren));
+    lightsPad.setAttribute('aria-pressed', String(lamps || siren));
+  };
   /** Sets everything up for the size and the strengths of the vehicle that stands in the street. */
   const fit = (): void => {
     const v = fleet.vehicle;
@@ -283,9 +291,10 @@ async function start(): Promise<void> {
     ghost.renew();
     post.box.set(half + 0.3, v.height + 0.4, long + mid + 0.33);
     tyres.lift();
-    traffic.setSiren(false);
+    emergency(false, false);
     sound.fit(v);
     hornPad.textContent = v.siren ? 'Siren' : 'Horn';
+    lightsPad.hidden = !v.siren;
     dress();
   };
   fleet.prepare = async (ride) => {
@@ -375,8 +384,13 @@ async function start(): Promise<void> {
     } else if (a === 'next') jobs.next();
     else if (a === 'horn') {
       if (!fleet.vehicle.siren) return;
-      traffic.setSiren(!traffic.siren);
-      hud.toast(traffic.siren ? 'Siren on: the others make room in the middle' : 'Siren off');
+      emergency(lights, !traffic.siren);
+      hud.toast(traffic.siren ? 'Siren on: the others make room in the middle' : lights ? 'Siren off, lights on' : 'Siren off');
+    } else if (a === 'lights') {
+      if (!fleet.vehicle.siren) return;
+      // With the siren on, this switches off both.
+      emergency(!(lights || traffic.siren), false);
+      hud.toast(lights ? 'Lights on' : 'Lights off');
     } else if (a === 'night') menu.set('night', !settings.night);
     else if (a === 'mute') {
       sound.setMuted(!sound.muted);
@@ -544,7 +558,7 @@ function buildBeacons(city: City): THREE.Points {
 }
 
 /** On-screen buttons for phones and tablets. */
-function touchPads(input: Input): HTMLElement {
+function touchPads(input: Input): { horn: HTMLElement; lights: HTMLElement } {
   const box = el('div', 'pads');
   const left = el('div');
   const right = el('div');
@@ -566,20 +580,23 @@ function touchPads(input: Input): HTMLElement {
   pad(right, 'brake', 'Brake', '▼');
   pad(right, 'gas', 'Accelerate', '▲');
   const top = el('div', 'top');
-  const tap = (action: 'pause' | 'camera', label: string, text: string): void => {
+  const tap = (action: 'pause' | 'camera' | 'lights', label: string, text: string): HTMLElement => {
     const b = el('button', 'small', text);
     b.setAttribute('aria-label', label);
     b.addEventListener('click', () => input.onAction(action));
     top.append(b);
+    return b;
   };
   tap('pause', 'Pause', 'II');
   tap('camera', 'Change camera', 'View');
   const horn = pad(top, 'horn', 'Horn or siren', 'Horn', 'small');
   horn.addEventListener('pointerdown', () => input.onAction('horn'));
+  const lights = tap('lights', 'Siren lights', 'Lights');
+  lights.classList.add('lights');
   box.append(left, right, top);
   ui.append(box);
   addEventListener('touchstart', () => document.body.classList.add('touch'), { once: true, passive: true });
-  return horn;
+  return { horn, lights };
 }
 
 start().catch((e: unknown) => {

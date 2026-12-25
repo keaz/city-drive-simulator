@@ -81,7 +81,8 @@ export class Menu {
        <div><dt>Space</dt><dd>Handbrake</dd></div>
        <div><dt>C</dt><dd>Change camera</dd></div>
        <div><dt>B</dt><dd>Look behind</dd></div>
-       <div><dt>H</dt><dd>Horn, or siren on and off</dd></div>
+       <div><dt>H</dt><dd>Horn, or siren with lights on and off</dd></div>
+       <div><dt>L</dt><dd>Siren lights without the siren</dd></div>
        <div><dt>N</dt><dd>Day or night</dd></div>
        <div><dt>R</dt><dd>Put the vehicle back on the road</dd></div>
        <div><dt>J</dt><dd>Show the way to the next job</dd></div>
