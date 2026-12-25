@@ -3,6 +3,9 @@ import { CAR, type Spec } from './physics.ts';
 // Everything that makes the vehicles differ, as plain numbers. The models come from tools/vehicles.mjs, which
 // also prints their sizes.
 
+/** For now every vehicle can be driven without buying it. `false` brings the prices back; what was bought stays bought. */
+export const ALL_UNLOCKED: boolean = true;
+
 export type VehicleId = 'sports' | 'taxi' | 'van' | 'service' | 'police' | 'tow' | 'ambulance' | 'schoolbus' | 'garbage' | 'bus' | 'fire';
 
 /** How the engine and the horn sound. */

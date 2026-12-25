@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Job } from '../src/jobs/plan.ts';
 import { Progress, type Store, vehicleItem } from '../src/jobs/progress.ts';
+import { ALL_UNLOCKED } from '../src/vehicle/vehicles.ts';
 import type { Result } from '../src/jobs/run.ts';
 
 const memory = (start?: string): Store & { text: string | null } => ({
@@ -81,4 +82,7 @@ test('vehicles are bought, chosen and saved, and stars count whichever vehicle w
   assert.equal(later.vehicle, 'taxi');
   assert.ok(later.owns(vehicleItem('taxi')) && !later.owns(vehicleItem('bus')));
   assert.equal(later.stars, 3);
+
+  // One that was not bought.
+  assert.equal(new Progress(memory(JSON.stringify({ vehicle: 'bus' }))).vehicle, ALL_UNLOCKED ? 'bus' : 'sports');
 });

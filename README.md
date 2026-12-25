@@ -1,7 +1,7 @@
 # City Drive
 
 A car simulator for the web browser: drive freely through a modern city with traffic, by day or night, or take one of 26
-jobs in its streets. With what you earn you buy better parts and ten more vehicles, from a taxi to a fire truck.
+jobs in its streets. There are eleven vehicles, from a sports car to a fire truck, and what you earn buys better parts.
 
 ## Run
 
@@ -51,6 +51,9 @@ lost: a job that went wrong starts again at once.
 Progress is saved in the browser, separately on each device. Clearing the site data in the browser starts a new game.
 
 ## Vehicles
+
+For now all vehicles are unlocked and free. To sell them for coins again, set `ALL_UNLOCKED` in `src/vehicle/vehicles.ts` to
+`false`; the prices below then apply.
 
 A tap on a vehicle in the garage puts it in the street behind the menu, also before it is bought. Tap one that you own to
 drive it. During a job the vehicle stays the same.

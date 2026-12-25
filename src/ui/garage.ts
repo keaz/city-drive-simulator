@@ -1,7 +1,7 @@
 import { type Part, PARTS, type Progress, vehicleItem } from '../jobs/progress.ts';
 import { thousands } from '../jobs/plan.ts';
 import { PAINTS, type Paint, RIMS, type Rims } from '../vehicle/playerCar.ts';
-import { type Vehicle, vehicleOf, VEHICLES } from '../vehicle/vehicles.ts';
+import { ALL_UNLOCKED, type Vehicle, vehicleOf, VEHICLES } from '../vehicle/vehicles.ts';
 import { el } from './hud.ts';
 import { coin, lock } from './icons.ts';
 
@@ -75,7 +75,7 @@ export class Garage {
     return vehicleOf(this.progress.vehicle);
   }
   private owns(v: Vehicle): boolean {
-    return !v.price || this.progress.owns(vehicleItem(v.id));
+    return ALL_UNLOCKED || !v.price || this.progress.owns(vehicleItem(v.id));
   }
   /** Shows a vehicle behind the menu. One that is already bought is taken for driving as well. */
   private take(v: Vehicle): void {

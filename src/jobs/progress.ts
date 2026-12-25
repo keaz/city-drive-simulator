@@ -1,3 +1,4 @@
+import { ALL_UNLOCKED } from '../vehicle/vehicles.ts';
 import type { Tune } from '../vehicle/physics.ts';
 import type { Job } from './plan.ts';
 import type { Result } from './run.ts';
@@ -62,7 +63,7 @@ export class Progress {
         if (b && typeof b.best === 'number' && Number.isFinite(b.best)) this.note(id, { stars: whole(b.stars, 3), best: b.best });
       if (Array.isArray(v.own)) d.own = v.own.filter((o) => typeof o === 'string');
       if (typeof v.wheels === 'string') d.wheels = v.wheels;
-      if (typeof v.vehicle === 'string' && this.owns(vehicleItem(v.vehicle))) d.vehicle = v.vehicle;
+      if (typeof v.vehicle === 'string' && (ALL_UNLOCKED || this.owns(vehicleItem(v.vehicle)))) d.vehicle = v.vehicle;
       for (const p of Object.keys(d.parts) as Part[]) d.parts[p] = whole(v.parts?.[p], 3);
     } catch {
       // A new game.
