@@ -290,7 +290,8 @@ export interface Tree extends Placement {
 }
 const SWITCH = [78, 94] as const;
 
-export function buildTrees(trees: readonly Tree[], sheet: LeafSheet): THREE.Group {
+/** `reach`: how far away the trees are still drawn at all, m. */
+export function buildTrees(trees: readonly Tree[], sheet: LeafSheet, reach = 0): THREE.Group {
   const group = new THREE.Group();
   const mNear = leafMaterial(sheet, [0, ...SWITCH]);
   const mFar = leafMaterial(sheet, [1, ...SWITCH]);
@@ -299,7 +300,7 @@ export function buildTrees(trees: readonly Tree[], sheet: LeafSheet): THREE.Grou
     if (mine.length === 0) return;
     const g = grow(s, k * 17 + 3);
     const near = scatter(g.near, mNear, mine, { cell: 110, reach: SWITCH[1] });
-    const far = scatter(g.far, mFar, mine, { cell: 260 });
+    const far = scatter(g.far, mFar, mine, { cell: reach ? 200 : 260, reach });
     // The near shadow pictures show the detailed trees, the far ones the simple trees.
     for (const m of near.children) {
       m.userData['cast'] = { layer: CAST.near };

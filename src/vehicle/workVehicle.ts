@@ -30,13 +30,13 @@ function part(mirror: Mirror, lamps: Lamps, o: { c: THREE.Texture; n?: THREE.Tex
     mirror: 'cube',
     coat: true,
     alpha: o.alpha ?? 1,
-    uniforms: { tCube: mirror, tC: { value: o.c }, tN: { value: o.n ?? LEVEL }, tR: { value: o.r ?? SMOOTH }, uLamps: lamps },
+    uniforms: { tCube: mirror, tC: { value: o.c }, tN: { value: o.n ?? LEVEL }, tR: { value: o.r ?? SMOOTH }, uBulbs: lamps },
     vertexPars: 'attribute vec4 color, tangent; varying vec2 vAt; varying vec3 vTan, vBit, vLight;',
     vertexMain: /* glsl */ `
       vAt = uv; vLight = color.rgb;
       vec3 n0 = normalize(mat3(toWorld) * objectNormal), t0 = dot(tangent.xyz, tangent.xyz) > 0.01 ? tangent.xyz : vec3(1.0, 0.0, 0.0);
       vTan = normalize(mat3(toWorld) * t0); vBit = cross(n0, vTan) * tangent.w;`,
-    fragmentPars: 'varying vec2 vAt; varying vec3 vTan, vBit, vLight; uniform sampler2D tC, tN, tR; uniform float uLamps[10];',
+    fragmentPars: 'varying vec2 vAt; varying vec3 vTan, vBit, vLight; uniform sampler2D tC, tN, tR; uniform float uBulbs[10];',
     surface: /* glsl */ `
       vec4 c = texture2D(tC, vAt), mr = texture2D(tR, vAt);
       vec3 n = texture2D(tN, vAt).xyz * 2.0 - 1.0;
@@ -45,10 +45,10 @@ function part(mirror: Mirror, lamps: Lamps, o: { c: THREE.Texture; n?: THREE.Tex
       // Smooth parts that are not metal are painted: dull colour below clear lacquer.
       coat = smoothstep(0.5, 0.25, mr.g) * (1.0 - metal);
       rough = mix(max(mr.g, 0.22), 0.5, coat);
-      glow = c.rgb * uLamps[int(vLight.b * 15.94 + 0.5)];
+      glow = c.rgb * uBulbs[int(vLight.b * 15.94 + 0.5)];
       occ = mix(0.25, 1.0, pow(vLight.r, 0.7));
       // Less light finds its way into the cabin and down to the wheels.
-      occ *= mix(mix(0.6, 1.0, smoothstep(0.1, 0.7, vWPos.y)), 0.3 + 0.5 * uNight, indoors);
+      occ *= mix(mix(0.6, 1.0, smoothstep(0.1, 0.7, LOW.y)), 0.3 + 0.5 * uNight, indoors);
       color *= 1.0 - 0.4 * indoors; sunK = 1.0 - 0.55 * indoors; coat *= 1.0 - indoors;`,
     options: { side: THREE.DoubleSide, ...o.options },
   });

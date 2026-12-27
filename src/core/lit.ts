@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { LIGHT, RAYS, shared } from './light.ts';
+import { FIELD, LIGHT, RAYS, shared } from './light.ts';
 import { RAYS as RAY_LAYER } from './layers.ts';
 
 // One small shader for everything that is lit. A material adds its own `surface` code, which may
@@ -29,14 +29,38 @@ export interface Surface {
   /** What clear glass and lacquer mirror: rays through the city (needs `withRays`) or the live picture round the car. */
   mirror?: 'city' | 'cube' | 'rays';
   coat?: boolean;
+  /** Rain lies on it: darker, smoother, with puddles in the hollows. */
+  wet?: boolean;
+  /** Open water. Its `alpha` is the share of it that mirrors: all but the foam. */
+  water?: boolean;
   leaf?: boolean;
   vertexColors?: boolean;
   options?: THREE.ShaderMaterialParameters;
 }
 
+/** Above 1, the alpha of the picture says how much of a mirror the wet ground is there; above 2, how much of one open water is. */
+const WET = /* glsl */ `
+  float wet = 0.0;
+  if (uWet > 0.0) {
+    float level = smoothstep(0.9, 0.99, G.y);
+    // Water gathers in wide shallow hollows; close by, the grain of the ground breaks its edge.
+    float pool = fbm(vWPos.xz * 0.16 + 3.7) + 0.35 * fbm(vWPos.xz * 0.9) + 0.05 * (vnoise(vWPos.xz * 14.0) - 0.5);
+    pool = smoothstep(0.62, 0.7, pool + 0.05 * uRain) * level;
+    float damp = uWet * mix(0.75, 1.0, vnoise(vWPos.xz * 0.45));
+    color *= mix(1.0, 0.5, damp) * mix(1.0, 0.75, pool * uWet);
+    rough = mix(mix(rough, 0.36, damp * level), 0.05, pool * uWet);
+    N = normalize(mix(N, G, max(0.5 * damp, pool)));
+    wet = uWet * level * mix(0.42, 1.0, pool);
+  }`;
+
+/** Only the first two lines of it: the height of the ground. */
+const GROUND_AT = FIELD.trim().split('\n').slice(0, 2).join('\n');
+
 const VERTEX = (o: Surface): string => /* glsl */ `
 varying vec3 vWPos, vWN, vTint;
+varying float vGround;
 uniform float uTime;
+${GROUND_AT}
 ${o.vertexPars ?? ''}
 void main(){
   vec3 transformed = position, objectNormal = normal;
@@ -54,6 +78,7 @@ void main(){
   ${o.vertexMain ?? ''}
   vec4 wp = toWorld * vec4(transformed, 1.0);
   vWPos = wp.xyz;
+  vGround = groundAt(wp.xz);
   vWN = mat3(toWorld) * objectNormal;
   gl_Position = projectionMatrix * viewMatrix * wp;
 }`;
@@ -70,6 +95,7 @@ const START = (o: Surface): string => /* glsl */ `
   float rough = uMake.x, metal = uMake.y, alpha = uMake.z, occ = 1.0, sunK = 1.0, coat = 0.0, thin = 0.0, indoors = 0.0;
   vec3 N = G;
   { ${o.surface ?? ''} }
+  ${o.wet ? WET : ''}
   rough = clamp(rough, 0.03, 1.0);
   if (f0.x < 0.0) f0 = mix(vec3(0.04), color, metal);
   float nv = clamp(dot(N, V), 0.03, 1.0), cf = 0.0;
@@ -89,13 +115,20 @@ void main(){
   gl_FragColor = vec4(0.0);
   if (!clear && cf <= 0.0) return;
   vec3 k = (clear ? envBrdf(f0, rough, nv) * (1.0 - cf) + cf : vec3(cf)) * mix(1.0, occ, 0.6);
-  gl_FragColor.rgb = k * cityMirror(vWPos + G * 0.3, ${o.coat ? 'rc' : 'reflect(-V, N)'}, 0.5 + min(rough, 0.25) * 4.0, ign(gl_FragCoord.xy + uFrame * 7.1));
+  gl_FragColor.rgb = k * cityMirror(LOW + G * 0.3, ${o.coat ? 'rc' : 'reflect(-V, N)'}, 0.5 + min(rough, 0.25) * 4.0, ign(gl_FragCoord.xy + uFrame * 7.1));
 }`;
 
 const FRAGMENT = (o: Surface): string => /* glsl */ `
 varying vec3 vWPos, vWN, vTint;
 uniform vec3 uColor; uniform vec3 uMake; uniform float uFollow;
 ${LIGHT}
+// Shadows of clouds that drift over city and land. They fall along the sun's rays from a layer 1200 m up.
+float cloudShade(vec3 p){
+  if (uClouds <= 0.0) return 1.0;
+  vec2 q = p.xz + uSunDir.xz / max(uSunDir.y, 0.25) * (1200.0 - p.y);
+  float c = vnoise(q * 0.0011 + uTime * vec2(0.0055, 0.003)) * 0.6 + vnoise(q * 0.0031 - uTime * vec2(0.004, 0.007) + 9.0) * 0.4;
+  return 1.0 - uClouds * smoothstep(0.47, 0.66, c);
+}
 ${o.mirror === 'cube' ? 'uniform samplerCube tCube;' : ''}
 ${o.fragmentPars ?? ''}
 void main(){
@@ -110,11 +143,13 @@ void main(){
       : `vec3 sun = uSunCol * (sh * sunK);
   vec3 direct = base / PI * sun * nl;`
   }
+  float clouds = cloudShade(vWPos);
+  sun *= clouds; direct *= clouds;
   vec3 gloss = sunGloss(f0, rough, N, V, nl) * sun${o.leaf ? ' * 0.3' : ''};
-  Ambient am = ambientAt(vWPos + G * 1.4);
+  Ambient am = ambientAt(LOW + G * 1.4);
   vec4 low = textureLod(tLamp, mapUv(vWPos.xz), 0.0);
   // Tree crowns keep some of the sky off what is below them.
-  float shade = occ * (1.0 - 0.5 * low.a * smoothstep(7.0, 2.5, vWPos.y));
+  float shade = occ * (1.0 - 0.5 * low.a * smoothstep(7.0, 2.5, LOW.y));
   vec3 soft = base * ambientOn(am, N) * shade;
   vec3 r = reflect(-V, N), mirror = envBrdf(f0, rough, nv);
   float hide = mix(1.0, shade, 0.35 + 0.65 * rough);
@@ -125,7 +160,7 @@ void main(){
   gloss = gloss * (1.0 - cf) + coat * sunGloss(vec3(0.04), 0.06, G, V, gl) * sun;`
       : ''
   }
-  if (uNight > 0.01) direct += mix(base, color, 0.25) * lampsOn(vWPos, N) * uNight * (1.0 - 0.95 * indoors);
+  if (uLamps > 0.01) direct += mix(base, color, 0.25) * lampsOn(vWPos, N) * uLamps * (1.0 - 0.95 * indoors);
   ${
     o.mirror === 'cube'
       ? `vec3 shine = textureLod(tCube, r, sqrt(rough) * 6.0).rgb * hide * mirror;
@@ -136,10 +171,12 @@ void main(){
   if (!follow) glow += dull * cf;`
         : 'vec3 shine = softMirror(r, rough, am) * hide * mirror;'
   }
+  ${o.wet ? 'bool pools = uPools > 0.5 && uPlain < 0.5; if (pools) shine *= 1.0 - wet;' : ''}
+  ${o.water ? '// Water mirrors the sky, or what the finished picture shows above it (post.ts).\n  bool pools = uPools > 0.5 && uPlain < 0.5; shine = pools ? shine * (1.0 - alpha) : skyAt(normalize(vec3(r.x, max(r.y, 0.03), r.z)), 1.0 + 6.0 * rough) * mirror;' : ''}
   vec3 all = direct + gloss + soft + shine + glow;
   // The share of light that small gaps and corners keep out (used by the pass for contact shadows).
   float share = dot(soft + shine * rough, vec3(1.0)) / max(dot(all, vec3(1.0)), 1e-4);
-  gl_FragColor = vec4(all, ${o.options?.transparent ? 'alpha' : 'clamp(share, 0.0, 1.0)'});
+  gl_FragColor = vec4(all, ${o.options?.transparent ? 'alpha' : o.wet ? 'pools && wet > 0.01 ? 1.0 + wet : clamp(share, 0.0, 1.0)' : o.water ? 'pools ? 2.05 + 0.9 * alpha : clamp(share, 0.0, 1.0)' : 'clamp(share, 0.0, 1.0)'});
 }`;
 
 /** Kinds of blending. All of them leave the light share stored in the picture's alpha alone. */
@@ -210,7 +247,7 @@ export function withRays<T extends THREE.Mesh>(mesh: T): T {
 
 /** A material that is not lit: lamps, screens, smoke. */
 export function plain(name: string, vertexShader: string, fragmentShader: string, options: THREE.ShaderMaterialParameters = {}): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({ name, vertexShader, fragmentShader, toneMapped: false, ...options, uniforms: { uTime: shared.uTime, uNight: shared.uNight, ...options.uniforms } });
+  return new THREE.ShaderMaterial({ name, vertexShader, fragmentShader, toneMapped: false, ...options, uniforms: { uTime: shared.uTime, uNight: shared.uNight, uLamps: shared.uLamps, ...options.uniforms } });
 }
 
 /** One plain material for painted, metal and stone things. `grit` is how uneven the tone is. */

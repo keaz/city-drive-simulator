@@ -1,8 +1,16 @@
 import type { P2 } from './geometry.ts';
 
 export type Collider =
-  | { kind: 'poly'; points: readonly P2[]; soft?: boolean }
-  | { kind: 'post'; x: number; z: number; r: number };
+  | ({ kind: 'poly'; points: readonly P2[]; soft?: boolean } & Between)
+  | ({ kind: 'post'; x: number; z: number; r: number } & Between);
+/** From what height to what height it is solid. Without these numbers it always is. `rail`: low enough to look over. */
+interface Between {
+  low?: number;
+  high?: number;
+  rail?: boolean;
+}
+/** Can something that stands on a road at height `y` touch it? */
+export const meets = (c: Between, y: number): boolean => (c.low ?? -Infinity) < y + 1.2 && (c.high ?? Infinity) > y + 0.25;
 
 export interface Contact {
   nx: number;
@@ -13,6 +21,8 @@ export interface Contact {
 }
 
 const CELL = 24;
+/** Vehicles this far above or below each other never touch, m. */
+export const APART = 3;
 
 /** Everything solid in the city, filed in a grid so only what is near the car is checked. */
 export class ColliderMap {
@@ -37,17 +47,17 @@ export class ColliderMap {
   }
 
   /** Is this point inside a wall? */
-  solid(x: number, z: number): boolean {
-    for (const c of this.near(x, z, 0)) if (c.kind === 'poly' && inside([x, z], c.points)) return true;
+  solid(x: number, z: number, y = 0): boolean {
+    for (const c of this.near(x, z, 0)) if (c.kind === 'poly' && !c.rail && meets(c, y) && inside([x, z], c.points)) return true;
     return false;
   }
 
   /** Does this outline touch anything solid? */
-  touches(me: readonly P2[]): boolean {
+  touches(me: readonly P2[], y = 0): boolean {
     const [ax, az] = me[0]!;
     const [bx, bz] = me[2]!;
     const near = this.near((ax + bx) / 2, (az + bz) / 2, Math.hypot(ax - bx, az - bz) / 2);
-    return [...near].some((c) => (c.kind === 'poly' ? overlap(me, c.points) : overlapPost(me, c.x, c.z, c.r)));
+    return [...near].some((c) => meets(c, y) && (c.kind === 'poly' ? overlap(me, c.points) : overlapPost(me, c.x, c.z, c.r)));
   }
 
   near(x: number, z: number, r: number): Set<Collider> {

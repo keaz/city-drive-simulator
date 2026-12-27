@@ -1,5 +1,6 @@
 import { Texture } from 'three';
 import { Plan } from '../src/core/bake.ts';
+import { planFar } from '../src/jobs/far.ts';
 import { planJobs, type Job, type Parking } from '../src/jobs/plan.ts';
 import { Net, spot, type Spot, type Track, turn } from '../src/jobs/route.ts';
 import { Run } from '../src/jobs/run.ts';
@@ -8,7 +9,11 @@ import { type Vehicle, VEHICLES } from '../src/vehicle/vehicles.ts';
 import { buildBuildings } from '../src/world/buildings.ts';
 import { boxPoints, ColliderMap, outline, overlap } from '../src/world/colliders.ts';
 import { buildStreet, type Street } from '../src/world/furniture.ts';
-import type { Piece } from '../src/world/lanes.ts';
+import { at, type Piece } from '../src/world/lanes.ts';
+import { layOut, type Things } from '../src/world/lots.ts';
+import { Outer } from '../src/world/outer.ts';
+import { buildOutskirts } from '../src/world/outskirts.ts';
+import { groundMaterials } from '../src/world/roads.ts';
 import { BAYS, buildLayout } from '../src/world/layout.ts';
 
 /** The real city without its pictures: a drawing board that ignores everything. */
@@ -24,7 +29,7 @@ export async function city(): Promise<{ net: Net; street: Street; colliders: Col
   const colliders = new ColliderMap();
   const plan = new Plan();
   const pause = async (): Promise<void> => undefined;
-  const { shops } = await buildBuildings(layout, photo, picture, colliders, plan, pause);
+  const { shops } = await buildBuildings(layout, photo, picture, photo, colliders, plan, pause);
   const street = await buildStreet(layout, colliders, plan, photo, shops, pause);
   const net = new Net(street.pieces);
   const first = net.between([0, 0], [0, 1]);
@@ -32,10 +37,33 @@ export async function city(): Promise<{ net: Net; street: Street; colliders: Col
   return { net, street, colliders, jobs: planJobs(net, shops, street.bays, street.parking, home), home };
 }
 
+/** The whole city with everything outside the centre. */
+export async function bigCity(): Promise<{ net: Net; outer: Outer; things: Things; colliders: ColliderMap; parking: Street['parking']; old: Job[]; far: Job[]; home: Spot }> {
+  const picture = new Texture();
+  const photo = { c: picture, n: picture };
+  const layout = buildLayout();
+  const colliders = new ColliderMap();
+  const plan = new Plan();
+  const pause = async (): Promise<void> => undefined;
+  const outer = new Outer(layout);
+  const things = layOut(outer);
+  const ground = { land: photo, asphalt: photo, paving: photo, grass: photo, photos: photo };
+  const { shops } = await buildBuildings(layout, photo, picture, photo, colliders, plan, pause, outer.open);
+  const out = await buildOutskirts(outer, things, groundMaterials(ground), ground, photo, picture, photo, colliders, plan, pause);
+  const { pieces, bays, parking } = await buildStreet(layout, colliders, plan, photo, shops, pause, things);
+  const inner = new Net(pieces);
+  const first = inner.between([0, 0], [0, 1]);
+  const home = spot(first, first.len * 0.55);
+  const old = planJobs(inner, shops, bays.filter((b) => !b.piece.path), parking, home);
+  const net = new Net([...pieces, ...outer.pieces]);
+  return { net, outer, things, colliders, parking, old, far: planFar(net, out.shops, things.lots, bays.filter((b) => b.piece.path), parking, old), home };
+}
+
 /** A simple driver: follows the line, slows down for corners and stops where the job wants it. Returns the finished run. */
-export function drive(net: Net, job: Job, o: { top: number; left: number; right: number; brake: number }, v: Vehicle = VEHICLES[0]!): Run {
+export function drive(net: Net, job: Job, o: { top: number; left: number; right: number; brake: number }, v: Vehicle = VEHICLES[0]!, outer?: Outer, each?: (car: CarPhysics, run: Run) => void): Run {
   const car = new CarPhysics(v.spec);
-  car.reset(job.start.x, job.start.z, job.start.yaw);
+  if (outer) stand(car, outer);
+  car.reset(job.start.x, job.start.z, job.start.yaw, job.start.y);
   const run = new Run(job);
   const legs: { track: Track; corners: { d: number; v: number }[] }[] = [];
   const add = (way: readonly Piece[], from: Spot, to: Spot): void => {
@@ -46,10 +74,19 @@ export function drive(net: Net, job: Job, o: { top: number; left: number; right:
       const q = way[i + 1];
       if (!q) return;
       const k = turn(p, q);
-      const end = track.near(p.x + p.fx * p.len, p.z + p.fz * p.len, d, d + p.len + 40).d;
+      const e = at(p, p.len, 0);
+      const end = track.near(e.x, e.z, d, d + p.len + 40).d;
       if (k !== 'ahead') corners.push({ d: end - 1, v: k === 'left' ? o.left : o.right });
       d = end;
     });
+    // Bends in the streets themselves: as fast as the corners allow, for their radius.
+    const hold = o.left ** 2 / 8;
+    if (outer)
+      for (let s = 8; s < track.length - 8; s += 5) {
+        const [a, b, c] = [track.at(s - 8), track.at(s), track.at(s + 8)];
+        const bend = Math.abs(Math.sin(Math.atan2(c.x - b.x, c.z - b.z) - Math.atan2(b.x - a.x, b.z - a.z))) / 8;
+        if (bend > 0.004) corners.push({ d: s, v: Math.max(4, Math.sqrt(hold / bend)) });
+      }
     legs.push({ track, corners });
   };
   if (job.kind === 'delivery') job.drops.reduce((a, b) => (add(net.way(a, b.spot), a, b.spot), b.spot), job.start);
@@ -68,6 +105,7 @@ export function drive(net: Net, job: Job, o: { top: number; left: number; right:
     const stop = want < 0.5;
     const steer = Math.max(-1, Math.min(1, Math.sin(turnTo) * 2.6));
     car.update(1 / 60, { throttle: stop ? 0 : Math.max(0, Math.min(1, -over * 0.6)), brake: stop ? 0 : Math.max(0, Math.min(1, over * 0.5)), steer, handbrake: stop });
+    each?.(car, run);
     if (run.step(1 / 60, car).includes('drop')) {
       leg++;
       d = 0;
@@ -76,10 +114,20 @@ export function drive(net: Net, job: Job, o: { top: number; left: number; right:
   return run;
 }
 
+/** Gives a car the ground of the big city. */
+export function stand(car: CarPhysics, outer: Outer): void {
+  car.road = (x, z, y) => outer.footing(x, z, y);
+  car.ground = (x, z, y) => {
+    const f = outer.footing(x, z, y);
+    return f.base + f.kerb;
+  };
+}
+
 /** Parks like a driving teacher: past the bay and then backwards along an S, or forwards when the bay before it is free. */
-export function park(j: Parking, others: readonly { x: number; z: number; yaw: number }[], vehicle: Vehicle = VEHICLES[0]!): Run {
+export function park(j: Parking, others: readonly { x: number; z: number; yaw: number }[], vehicle: Vehicle = VEHICLES[0]!, outer?: Outer): Run {
   const car = new CarPhysics(vehicle.spec);
-  car.reset(j.start.x, j.start.z, j.start.yaw);
+  if (outer) stand(car, outer);
+  car.reset(j.start.x, j.start.z, j.start.yaw, j.start.y);
   const run = new Run(j);
   const s = Math.sin(j.bay.yaw);
   const c = Math.cos(j.bay.yaw);

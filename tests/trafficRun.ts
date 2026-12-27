@@ -3,13 +3,14 @@ import { Vector3 } from 'three';
 import { Traffic } from '../src/traffic/traffic.ts';
 import { CarPhysics } from '../src/vehicle/physics.ts';
 import { vehicleOf } from '../src/vehicle/vehicles.ts';
-import { at, buildPieces } from '../src/world/lanes.ts';
+import { at, buildPieces, type Piece } from '../src/world/lanes.ts';
 import { buildLayout } from '../src/world/layout.ts';
+import type { Outer, Strip } from '../src/world/outer.ts';
 
 /** Runs `target` cars for three minutes and checks that they neither overlap nor get stuck. */
 export function drive(target: number, atLeast: number): void {
   const layout = buildLayout();
-  const traffic = new Traffic(buildPieces(layout), layout, []);
+  const traffic = new Traffic(buildPieces(layout), []);
   traffic.target = target;
   const player = new CarPhysics();
   player.reset(layout.xRoads[4]!.pos + 60, layout.zRoads[4]!.pos + 50, 0); // inside a block, out of the way
@@ -27,6 +28,30 @@ export function drive(target: number, atLeast: number): void {
   assert.ok(slowest > 2, `traffic slowed to ${slowest.toFixed(1)} m/s`);
 }
 
+/** Drives slowly through a district for a minute and a half and checks the traffic around. */
+export function visit(outer: Outer, pieces: readonly Piece[], front: Strip['front'] | 'motorway'): void {
+  const strip = outer.strips.filter((s) => (front === 'motorway' ? s.road.kind === 'motorway' : s.front === front)).sort((a, b) => b.path.len - a.path.len)[0]!;
+  const piece = strip.pieces[0]!;
+  const traffic = new Traffic(pieces, []);
+  traffic.target = 58;
+  const player = new CarPhysics();
+  // Beside the street, so that nobody has to wait.
+  const q = at(piece, piece.len / 2, piece.road.half + 30);
+  player.reset(q.x, q.z, q.yaw, q.y);
+  const events = { crash: () => assert.fail('no crash expected'), horn: () => undefined };
+  traffic.update(1 / 30, 0, player, new Vector3(), events, true);
+  let slowest = Infinity;
+  for (let i = 1; i <= 90 * 30; i++) {
+    traffic.update(1 / 30, i / 30, player, new Vector3(), events);
+    if (i % 150 === 0) {
+      assert.equal(traffic.overlaps(), 0, `${front}: cars overlap after ${String(i / 30)} s`);
+      slowest = Math.min(slowest, traffic.meanSpeed);
+    }
+  }
+  assert.ok(traffic.count >= 12, `${front}: only ${String(traffic.count)} cars`);
+  assert.ok(slowest > 2, `${front}: traffic slowed to ${slowest.toFixed(1)} m/s`);
+}
+
 /** Glides down the middle of an avenue at 54 km/h, straight through every red light, and counts the cars it runs into. */
 export function glide(siren: boolean): number {
   const layout = buildLayout();
@@ -35,7 +60,7 @@ export function glide(siren: boolean): number {
   let hits = 0;
   for (const index of [2, 4, 6]) {
     const way = pieces.filter((p) => p.dir === 0 && p.road.index === index).sort((a, b) => (a.z - b.z) * a.fz);
-    const traffic = new Traffic(pieces, layout, []);
+    const traffic = new Traffic(pieces, []);
     traffic.target = 88;
     const car = new CarPhysics(spec);
     const view = new Vector3(way[0]!.fx, 0, way[0]!.fz);

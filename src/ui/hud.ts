@@ -1,5 +1,8 @@
 import type { Jobs } from '../jobs/director.ts';
+import { EDGE, WATER } from '../world/land.ts';
 import type { CityLayout } from '../world/layout.ts';
+import { CELL, type Outer, SIDE } from '../world/outer.ts';
+import type { Path } from '../world/path.ts';
 import type { CarPhysics } from '../vehicle/physics.ts';
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', html = ''): HTMLElementTagNameMap[K] => {
@@ -8,6 +11,44 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', html = ''):
   e.innerHTML = html;
   return e;
 };
+/** Land, water and the streets outside the centre. One pixel is one metre. */
+function drawWide(outer: Outer): HTMLCanvasElement {
+  const c = el('canvas');
+  c.width = c.height = EDGE * 2;
+  const g = c.getContext('2d')!;
+  // The land from its heights: water, shore and hills.
+  const small = el('canvas');
+  small.width = small.height = SIDE;
+  const s = small.getContext('2d')!;
+  const picture = s.createImageData(SIDE, SIDE);
+  outer.land.forEach((h, i) => {
+    const k = Math.min(1, Math.max(0, h / 40));
+    const tone = h < WATER ? [38, 74, 104] : [32 + 22 * k, 44 + 22 * k, 40 + 10 * k];
+    picture.data.set([...tone, 255], i * 4);
+  });
+  s.putImageData(picture, 0, 0);
+  g.drawImage(small, -CELL / 2, -CELL / 2, SIDE * CELL, SIDE * CELL);
+  g.translate(EDGE, EDGE);
+  g.lineJoin = 'round';
+  const line = (p: Path, width: number, colour: string): void => {
+    g.strokeStyle = colour;
+    g.lineWidth = width;
+    g.beginPath();
+    for (let i = 0; i < p.count; i++) g.lineTo(p.x[i]!, p.z[i]!);
+    g.stroke();
+  };
+  const fast = (kind: string): boolean => kind === 'motorway' || kind === 'ramp';
+  for (const { path, road } of outer.strips) if (!fast(road.kind)) line(path, road.half * 2, '#8b97a5');
+  g.fillStyle = '#8b97a5';
+  for (const { edge } of outer.crossings) {
+    g.beginPath();
+    for (const e of edge) g.lineTo(e.x, e.z);
+    g.fill();
+  }
+  // The motorway runs above the other streets.
+  for (const { path, road } of outer.strips) if (fast(road.kind)) line(path, road.half * 2, '#c9a35a');
+  return c;
+}
 const ARC = 2 * Math.PI * 88 * 0.72;
 
 /** Speed, revs, gear and the map. */
@@ -19,12 +60,14 @@ export class Hud {
   private readonly map = el('canvas', 'map');
   private readonly toastBox = el('div', 'toast');
   private readonly plan: HTMLCanvasElement;
+  /** Everything outside the centre, coarser. */
+  private readonly wide: HTMLCanvasElement;
   private readonly scale = 1.6;
   private readonly layout: CityLayout;
   private hide = 0;
   private shownSpeed = -1;
 
-  constructor(parent: HTMLElement, layout: CityLayout) {
+  constructor(parent: HTMLElement, layout: CityLayout, outer: Outer) {
     this.layout = layout;
     const dash = (r: number, len: number): string => `stroke-dasharray="${String(len)} ${String(2 * Math.PI * r)}"`;
     const ticks = Array.from({ length: 9 }, (_, i) => {
@@ -49,6 +92,7 @@ export class Hud {
     this.root.append(this.map, dial, this.toastBox);
     parent.append(this.root);
     this.plan = this.drawPlan();
+    this.wide = drawWide(outer);
   }
 
   toast(text: string, seconds = 1.7): void {
@@ -109,6 +153,10 @@ export class Hud {
     g.scale(zoom, zoom);
     g.translate(-p.x, -p.z);
     const b = this.layout.bounds;
+    // Only the part that can be seen, or the browser moves the whole picture in every frame.
+    const reach = 260;
+    const [x, z] = [Math.min(EDGE - reach, Math.max(reach - EDGE, p.x)), Math.min(EDGE - reach, Math.max(reach - EDGE, p.z))];
+    g.drawImage(this.wide, x - reach + EDGE, z - reach + EDGE, reach * 2, reach * 2, x - reach, z - reach, reach * 2, reach * 2);
     g.drawImage(this.plan, b.x0 - 100, b.z0 - 100, b.x1 - b.x0 + 200, b.z1 - b.z0 + 200);
     if (jobs.way) {
       const { points, from, colour } = jobs.way;

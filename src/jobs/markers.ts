@@ -20,6 +20,9 @@ const WARN = 130;
 const BOARDS = KINDS.length + 2;
 const GATE = { half: 3.45, top: 4.5 };
 const WHITE = new THREE.Color(1, 1, 1);
+const AMBER = new THREE.Color('#ffb21a');
+const RED = new THREE.Color('#ff3b2f');
+const mixed = new THREE.Color();
 
 class Shape {
   private readonly pos: number[] = [];
@@ -96,9 +99,9 @@ class Copies {
   begin(): void {
     this.n = 0;
   }
-  put(x: number, z: number, yaw: number, c: THREE.Color, strength: number, kind = 0, extra = 0): void {
+  put(q: On, c: THREE.Color, strength: number, kind = 0, extra = 0): void {
     if (strength < 0.01 || this.n >= this.mesh.instanceMatrix.count) return;
-    this.mesh.setMatrixAt(this.n, this.at.makeRotationY(yaw).setPosition(x, 0, z));
+    this.mesh.setMatrixAt(this.n, this.at.makeRotationFromEuler(tilt.set(-Math.atan(q.grade ?? 0), q.yaw, 0, 'YXZ')).setPosition(q.x, q.y ?? 0, q.z));
     this.tint.setXYZW(this.n, c.r, c.g, c.b, strength);
     this.kind.setXY(this.n++, kind, extra);
   }
@@ -108,6 +111,16 @@ class Copies {
     this.mesh.instanceMatrix.needsUpdate = this.tint.needsUpdate = this.kind.needsUpdate = true;
   }
 }
+
+/** A place on the road: with a height and a slope outside the centre. */
+interface On {
+  x: number;
+  y?: number;
+  z: number;
+  yaw: number;
+  grade?: number;
+}
+const tilt = new THREE.Euler();
 
 /** The signs over the rings: a coloured board with the drawing of the job. */
 function signs(): THREE.CanvasTexture {
@@ -233,17 +246,20 @@ void main(){
 
 /** What is shown now. The director fills this in for every frame. */
 export interface Scene {
-  rings: { x: number; z: number; yaw: number; kind: JobKind; strength: number; fill: number }[];
-  gates: { gate: Gate; strength: number; last: boolean }[];
-  bay: { x: number; z: number; yaw: number; good: boolean } | null;
+  rings: (On & { kind: JobKind; strength: number; fill: number })[];
+  /** `tone`: its own colour, for a gate that belongs to no race. */
+  gates: { gate: Gate; strength: number; last: boolean; tone?: string }[];
+  bay: (On & { good: boolean }) | null;
   /** The way, how far along it the car is, and whose colour it has. */
-  way: { track: Track; from: number; to: number; kind: JobKind } | null;
+  /** `heat`: how much too fast the car is for a place on the way, 0 to 1. */
+  way: { track: Track; from: number; to: number; kind: JobKind; heat?: (d: number) => number } | null;
 }
 
 /** Draws what belongs to the jobs into the streets. */
 export class Markers {
   readonly group = new THREE.Group();
   private readonly colour = new Map(KINDS.map((k) => [k, new THREE.Color(COLOURS[k])]));
+  private readonly tones = new Map<string, THREE.Color>();
   private readonly rings: Copies;
   private readonly gates: Copies;
   private readonly bays: Copies;
@@ -251,11 +267,12 @@ export class Markers {
   private readonly turns: Copies;
 
   constructor() {
-    const m = plain('markers', VERTEX, FRAGMENT, { ...OVERLAY, side: THREE.DoubleSide, uniforms: { tSigns: { value: signs() } }, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+    // The marks cover the road and take away the wet road's mirror below them, or the low sun on it would hide them.
+    const m = plain('markers', VERTEX, FRAGMENT, { ...OVERLAY, blendDstAlpha: THREE.OneMinusSrcAlphaFactor, side: THREE.DoubleSide, uniforms: { tSigns: { value: signs() } }, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
     const R = 2.35;
     const { half, top } = GATE;
     this.rings = new Copies(new Shape().flat(0, R, R, 1, 1).tube(1, [0, 0.02, 0], [0, 2.8, 0], R * 0.9, 36).sign(), m, RINGS, 3);
-    this.gates = new Copies(new Shape().veil().tube(3, [-half, 0, 0], [-half, top, 0], 0.06, 8).tube(3, [half, 0, 0], [half, top, 0], 0.06, 8).tube(3, [-half, top, 0], [half, top, 0], 0.06, 8), m, 4, 4);
+    this.gates = new Copies(new Shape().veil().tube(3, [-half, 0, 0], [-half, top, 0], 0.06, 8).tube(3, [half, 0, 0], [half, top, 0], 0.06, 8).tube(3, [-half, top, 0], [half, top, 0], 0.06, 8), m, 12, 4);
     this.bays = new Copies(new Shape().flat(5, BAYS.wide / 2, BAYS.len / 2, BAYS.wide / 2, BAYS.len / 2).sign(), m, 1, 3);
     this.arrows = new Copies(new Shape().flat(6, 0.75, 1.5, 1, 1), m, ARROWS, 2);
     this.turns = new Copies(new Shape().sign(), m, 1, 5);
@@ -269,14 +286,17 @@ export class Markers {
     const far = (r: { x: number; z: number }): number => (r.x - eye.x) ** 2 + (r.z - eye.z) ** 2;
     s.rings.sort((a, b) => far(b) - far(a));
     s.gates.sort((a, b) => far(b.gate) - far(a.gate));
-    for (const r of s.rings) this.rings.put(r.x, r.z, r.yaw, this.colour.get(r.kind)!, r.strength, KINDS.indexOf(r.kind), r.fill);
-    for (const g of s.gates) this.gates.put(g.gate.x, g.gate.z, g.gate.yaw, this.colour.get('race')!, g.strength, 0, g.last ? 1 : 0);
-    if (s.bay) this.bays.put(s.bay.x, s.bay.z, s.bay.yaw, s.bay.good ? WHITE : this.colour.get('parking')!, 1, 3);
+    for (const r of s.rings) this.rings.put(r, this.colour.get(r.kind)!, r.strength, KINDS.indexOf(r.kind), r.fill);
+    for (const g of s.gates) {
+      if (g.tone && !this.tones.has(g.tone)) this.tones.set(g.tone, new THREE.Color(g.tone));
+      this.gates.put(g.gate, g.tone ? this.tones.get(g.tone)! : this.colour.get('race')!, g.strength, 0, g.last ? 1 : 0);
+    }
+    if (s.bay) this.bays.put(s.bay, s.bay.good ? WHITE : this.colour.get('parking')!, 1, 3);
     if (s.way) {
       // Arrows keep their place on the road while the car drives over them.
-      const { track, from, to, kind } = s.way;
+      const { track, from, to, kind, heat } = s.way;
       const bend = track.bends.find((b) => b.d > from);
-      if (bend && bend.d < from + WARN) this.turns.put(bend.x, bend.z, 0, this.colour.get(kind)!, Math.min(1, (from + WARN - bend.d) / 25), KINDS.length + (bend.left ? 0 : 1));
+      if (bend && bend.d < from + WARN) this.turns.put({ ...bend, yaw: 0 }, this.colour.get(kind)!, Math.min(1, (from + WARN - bend.d) / 25), KINDS.length + (bend.left ? 0 : 1));
       const first = Math.ceil((from + 5) / GAP);
       for (let i = 0; i < ARROWS; i++) {
         const d = (first + i) * GAP;
@@ -284,7 +304,9 @@ export class Markers {
         const q = track.at(d);
         const ahead = d - from;
         const wave = 0.4 + 0.6 * Math.pow(0.5 + 0.5 * Math.cos(d * 0.11 - time * 5), 3);
-        this.arrows.put(q.x, q.z, q.yaw, this.colour.get(kind)!, 0.85 * Math.min(1, (ahead - 4) / 5) * Math.min(1, (ARROWS * GAP - ahead) / 50), 0, wave);
+        const h = heat?.(d) ?? 0;
+        const base = this.colour.get(kind)!;
+        this.arrows.put(q, h <= 0 ? base : (h < 0.5 ? mixed.copy(base).lerp(AMBER, h * 2) : mixed.copy(AMBER).lerp(RED, h * 2 - 1)).multiplyScalar(1 + 0.6 * Math.min(1, h)), Math.min(1, (ahead - 4) / 5) * Math.min(1, (ARROWS * GAP - ahead) / 50), 0, h > 0 ? Math.max(wave, 0.65 + 0.35 * Math.min(1, h)) : wave);
       }
     }
     for (const c of all) c.end();

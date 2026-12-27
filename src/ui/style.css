@@ -10,8 +10,9 @@
 [hidden] { display: none !important; }
 html, body { height: 100%; overflow: hidden; background: #0b0e12; }
 /* A still of the first view, until the city is ready. */
-body { background: #0b0e12 url('/assets/still-day.webp') center / cover; }
-body.night { background-image: url('/assets/still-night.webp'); }
+body { background: #0b0e12 url('/assets/still-evening.webp') center / cover; }
+body[data-time='day'] { background-image: url('/assets/still-day.webp'); }
+body[data-time='night'] { background-image: url('/assets/still-night.webp'); }
 #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; opacity: 0; transition: opacity 0.5s; }
 .ready #view { opacity: 1; }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
@@ -130,11 +131,21 @@ h1 { font-size: clamp(44px, 6vw, 68px); font-weight: 700; letter-spacing: -0.035
 .what small { font-size: 14px; color: var(--dim); }
 .task > b { font-size: 34px; font-weight: 600; letter-spacing: -0.02em; line-height: 1; min-width: 2.4em; text-align: center; font-variant-numeric: tabular-nums; }
 .task.hot > b { color: #ff6a4d; }
+.task > b small { font-size: 0.5em; font-weight: 500; color: var(--dim); letter-spacing: 0; }
+.card .order { list-style: decimal inside; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 3px 14px; font-size: 14px; color: var(--dim); }
+.card .order .me { color: var(--amber); font-weight: 600; }
 .side { font-size: 14px; color: var(--dim); min-width: 74px; font-variant-numeric: tabular-nums; }
 .side b { color: var(--ink); font-size: 16px; }
 .count { position: absolute; left: 0; right: 0; top: 20%; text-align: center; font-size: clamp(90px, 22vmin, 190px); font-weight: 700; line-height: 1; letter-spacing: -0.04em; text-shadow: 0 4px 30px rgb(0 0 0 / 0.45); }
 .beat { animation: beat 0.9s ease-out both; }
 @keyframes beat { from { scale: 1.25; opacity: 0; } 18% { scale: 1; opacity: 1; } 75% { opacity: 1; } to { opacity: 0; } }
+.chain { position: absolute; left: 50%; top: 96px; translate: -50% -8px; display: grid; grid-template-columns: auto auto; column-gap: 10px; align-items: baseline; justify-items: center; padding: 6px 18px 10px; border-radius: 8px; background: var(--glass); opacity: 0; transition: opacity 0.2s, translate 0.2s; overflow: hidden; white-space: nowrap; }
+.chain.on { opacity: 1; translate: -50% 0; }
+.chain small { grid-column: 1 / 3; font-size: 12px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.08em; }
+.chain b { font-size: 26px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.chain i { font-style: normal; font-size: 18px; font-weight: 600; color: var(--amber); }
+.chain u { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--amber); transform-origin: left; }
+.touch .chain { top: 140px; }
 .tips { position: absolute; left: 50%; top: 25%; translate: -50% 0; display: grid; justify-items: center; gap: 6px; }
 .tips div { padding: 6px 14px; border-radius: 6px; background: var(--glass); font-size: 17px; animation: tip 2.4s ease-out both; }
 .tips b { color: var(--amber); margin-right: 8px; }
@@ -221,6 +232,7 @@ kbd { font: inherit; font-size: 12px; font-weight: 600; opacity: 0.65; margin-le
   .side { min-width: 0; }
   .touch .toast, .touch.busy .toast { top: auto; bottom: 170px; width: max-content; max-width: calc(100% - 40px); text-align: center; }
   .touch .tips { top: auto; bottom: 220px; }
+  .touch .chain { top: 268px; }
   .touch .card { top: 208px; width: min(340px, calc(100% - 24px)); }
   .pads { padding-inline: 12px; }
   .pads div { gap: 8px; }

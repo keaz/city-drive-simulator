@@ -1,6 +1,7 @@
 import { clock, type Job, thousands } from '../jobs/plan.ts';
 import type { Best, Reward } from '../jobs/progress.ts';
 import type { Result } from '../jobs/run.ts';
+import type { Chain } from '../jobs/skills.ts';
 import { badge, coin, stars } from './icons.ts';
 import { el } from './hud.ts';
 
@@ -37,6 +38,7 @@ export class JobPanel {
   private readonly count = el('div', 'count');
   private readonly card = el('div', 'card');
   private readonly tips = el('div', 'tips');
+  private readonly chain = el('div', 'chain', '<small></small><b></b><i></i><u></u>');
   private readonly what: HTMLElement;
   private readonly main: HTMLElement;
   private readonly side: HTMLElement;
@@ -49,7 +51,7 @@ export class JobPanel {
     this.main = this.task.querySelector('b')!;
     this.side = this.task.querySelector('.side')!;
     this.card.setAttribute('role', 'status');
-    this.root.append(this.purse, this.task, this.count, this.tips, this.card);
+    this.root.append(this.purse, this.task, this.chain, this.count, this.tips, this.card);
     parent.append(this.root);
   }
 
@@ -58,13 +60,24 @@ export class JobPanel {
     write(this.purse, `<div><b>Level ${String(level)}</b>${stars(1, 1)}<span>${String(have)}</span>${coin}<span>${thousands(coins)}</span></div><small>${next}</small>`);
   }
 
-  setTask(job: Job | null, t?: Task): void {
+  setTask(job: Pick<Job, 'kind' | 'name'> | null, t?: Task): void {
     this.task.classList.toggle('on', !!job);
     if (!job || !t) return;
     write(this.what, `${badge(job.kind)}<span><strong>${job.name}</strong><small>${t.line}</small></span>`);
     write(this.main, t.main);
     write(this.side, t.side);
     this.task.classList.toggle('hot', t.hot);
+  }
+
+  /** The skill chain: its last skill, the points, what they are multiplied by and the time that is left. */
+  setChain(c: Chain | null): void {
+    this.chain.classList.toggle('on', !!c);
+    if (!c) return;
+    const [name, points, times, left] = this.chain.children as unknown as HTMLElement[];
+    write(name!, c.name);
+    write(points!, thousands(c.points));
+    write(times!, `×${String(c.times)}`);
+    left!.style.transform = `scaleX(${Math.max(0, c.left).toFixed(2)})`;
   }
 
   /** Large number in the middle, before the start. */
@@ -112,7 +125,7 @@ export class JobPanel {
   }
 
   /** The result. `more`: there is another job to go to. */
-  end(job: Job, r: Result, reward: Reward, opened: number, more: boolean): void {
+  end(job: Job, r: Result, reward: Reward, opened: number, more: boolean, order: readonly string[] = []): void {
     const extra = [
       reward.record && r.ok ? '<em>New best</em>' : '',
       reward.level ? `<em>Level ${String(reward.level)}${opened ? `: ${String(opened)} new ${opened === 1 ? 'job' : 'jobs'} on the map` : ''}</em>` : '',
@@ -122,6 +135,7 @@ export class JobPanel {
       `<header>${badge(job.kind)}<h2>${r.text}</h2>${reward.coins ? `<span class="pay">+${thousands(reward.coins)}${coin}</span>` : ''}</header>
        <div class="score">${stars(r.stars)}${r.ok || job.kind === 'drift' ? `<b>${said(job, r.value)}</b>` : ''}</div>
        ${extra ? `<p class="news">${extra}</p>` : ''}
+       ${order.length ? `<ol class="order">${order.map((n) => `<li${n === 'You' ? ' class="me"' : ''}>${n}</li>`).join('')}</ol>` : ''}
        <ul>${job.goals.map((g, i) => `<li class="${r.goals[i] ? '' : 'missed'}">${stars(r.goals[i] ? 1 : 0, 1)}${g}</li>`).join('')}</ul>
        <footer><button class="again">Again <kbd>Enter</kbd></button><button class="next">${more ? 'Next job <kbd>J</kbd>' : 'Drive on'}</button></footer>`,
       true,

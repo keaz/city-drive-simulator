@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { shared, SUN_RANGE } from './light.ts';
 import { plain } from './lit.ts';
-import { SUN } from './sky.ts';
 
 // Sun shadows in four pictures of growing size round the camera, side by side in one texture.
 // The two big ones change slowly, so they are drawn less often.
@@ -11,9 +10,8 @@ const EVERY = [1, 1, 2, 4];
 /** How far the shadow camera stands above the ground it looks at. */
 const BACK = SUN_RANGE * 0.57;
 
-const X = new THREE.Vector3(0, 1, 0).cross(SUN).normalize();
-const Y = SUN.clone().cross(X).normalize();
-const FACING = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(X, Y, SUN));
+/** Across and up in the shadow pictures, and towards the sun. */
+const [X, Y, SUN] = [shared.uSunX.value, shared.uSunY.value, shared.uSunDir.value];
 const TO_UV = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
 
 const VERTEX = (main: string, pars = ''): string => /* glsl */ `
@@ -52,6 +50,8 @@ export class SunShadows {
   target!: THREE.WebGLRenderTarget;
   private readonly casters: Caster[] = [];
   private readonly renderer: THREE.WebGLRenderer;
+  /** Height of the ground round the viewer. */
+  level = 0;
   private frame = 0;
   private res = 0;
 
@@ -59,14 +59,20 @@ export class SunShadows {
     this.renderer = renderer;
     this.scene.matrixWorldAutoUpdate = false;
     this.cameras.forEach((c, i) => {
-      c.quaternion.copy(FACING);
       if (i < 2) c.layers.enable(CAST.near);
       if (i === 1 || i === 2) c.layers.enable(CAST.middle);
       if (i > 1) c.layers.enable(CAST.far);
     });
-    shared.uSunX.value.copy(X);
-    shared.uSunY.value.copy(Y);
     shared.uSunSize.value.set(...(METRES as [number, number, number, number]));
+  }
+
+  /** Call when the sun has moved. */
+  aim(): void {
+    X.set(0, 1, 0).cross(SUN).normalize();
+    Y.copy(SUN).cross(X).normalize();
+    const facing = new THREE.Matrix4().makeBasis(X, Y, SUN);
+    for (const c of this.cameras) c.quaternion.setFromRotationMatrix(facing);
+    this.frame = 0;
   }
 
   resize(res: number): void {
@@ -134,7 +140,7 @@ export class SunShadows {
     const e = eye.matrixWorld.elements;
     const flat = Math.hypot(e[8]!, e[10]!) || 1;
     const ahead = size * 0.33;
-    mid.set(e[12]! - (e[8]! / flat) * ahead, 0, e[14]! - (e[10]! / flat) * ahead);
+    mid.set(e[12]! - (e[8]! / flat) * ahead, this.level, e[14]! - (e[10]! / flat) * ahead);
     // Whole steps of one pixel, so edges do not crawl while driving.
     const step = size / this.res;
     const x = Math.round(mid.dot(X) / step) * step;

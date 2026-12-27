@@ -79,6 +79,9 @@ export class Slide {
   }
 }
 
+/** 1st, 2nd, 3rd, 4th. */
+export const nth = (n: number): string => `${String(n)}${n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th'}`;
+
 /** One job while it is running. Knows nothing about pictures or sound. */
 export class Run {
   readonly job: Job;
@@ -91,6 +94,8 @@ export class Run {
   score = 0;
   readonly slide = new Slide();
   result: Result | null = null;
+  /** In a race against others: the player's place now, and how many take part. */
+  place: readonly [number, number] | null = null;
   private still = 0;
   private bumped = -9;
   /** Distance to the next gate in the frame before, m. */
@@ -98,6 +103,17 @@ export class Run {
 
   constructor(job: Job) {
     this.job = job;
+  }
+
+  /** Everything that changes, to go back to this moment later. */
+  save(): unknown {
+    const own = (o: object): Record<string, number> => Object.fromEntries(Object.entries(o).filter(([, v]) => typeof v === 'number')) as Record<string, number>;
+    return { run: own(this), slide: own(this.slide) };
+  }
+  load(from: unknown): void {
+    const s = from as { run: object; slide: object };
+    Object.assign(this, s.run);
+    Object.assign(this.slide, s.slide);
   }
 
   get left(): number {
@@ -133,7 +149,8 @@ export class Run {
       if (through) {
         this.next++;
         this.ahead = -Infinity;
-        if (this.next === j.gates.length) return ['gate', this.end([true, this.time <= j.times[1], this.time <= j.times[2]], 'Finished')];
+        const p = this.place;
+        if (this.next === j.gates.length) return ['gate', p ? this.end([true, p[0] <= 3, p[0] === 1], p[0] === 1 ? 'You won' : `${nth(p[0])} of ${String(p[1])}`) : this.end([true, this.time <= j.times[1], this.time <= j.times[2]], 'Finished')];
         out.push('gate');
       }
     } else if (j.kind === 'drift') {

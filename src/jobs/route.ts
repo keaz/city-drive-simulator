@@ -1,5 +1,5 @@
 import { clamp } from '../core/rng.ts';
-import { at, type Piece } from '../world/lanes.ts';
+import { at, bend, beyond, corner, on, type Piece } from '../world/lanes.ts';
 
 /** A place in a lane. */
 export interface Spot {
@@ -8,42 +8,46 @@ export interface Spot {
   s: number;
   left: number;
   x: number;
+  y: number;
   z: number;
   yaw: number;
+  grade: number;
 }
 export function spot(piece: Piece, s: number, left = piece.road.lanes[0]!): Spot {
-  return { piece, s, left, ...at(piece, s, left), yaw: Math.atan2(piece.fx, piece.fz) };
+  return { piece, s, left, ...at(piece, s, left) };
 }
 
 export type Turn = 'left' | 'right' | 'ahead';
-export function turn(p: Piece, q: Piece): Turn {
-  if (q.dir === p.dir) return 'ahead';
-  return p.fx * q.lx + p.fz * q.lz < 0 ? 'left' : 'right';
-}
+export const turn: (p: Piece, q: Piece) => Turn = bend;
 
 /** A line to follow, measured from its start. */
 export class Track {
-  readonly points: { x: number; z: number; d: number }[] = [];
+  readonly points: { x: number; y: number; z: number; d: number }[] = [];
   /** Corners: where each one begins, and the place across the crossing, straight ahead of the driver. */
-  readonly bends: { d: number; left: boolean; x: number; z: number }[] = [];
+  readonly bends: { d: number; left: boolean; x: number; y: number; z: number }[] = [];
 
-  add(x: number, z: number): void {
+  add(x: number, z: number, y = 0): void {
     const l = this.points.at(-1);
     const d = l ? Math.hypot(x - l.x, z - l.z) : 0;
     if (l && d < 0.05) return;
-    this.points.push({ x, z, d: (l?.d ?? 0) + d });
+    this.points.push({ x, y, z, d: (l?.d ?? 0) + d });
   }
   get length(): number {
     return this.points.at(-1)?.d ?? 0;
   }
-  at(d: number): { x: number; z: number; yaw: number } {
+  at(d: number): { x: number; y: number; z: number; yaw: number; grade: number } {
     const p = this.points;
     let i = 1;
-    while (i < p.length - 1 && p[i]!.d < d) i++;
+    let end = p.length - 1;
+    while (i < end) {
+      const m = (i + end) >> 1;
+      if (p[m]!.d < d) i = m + 1;
+      else end = m;
+    }
     const a = p[i - 1]!;
     const b = p[i] ?? a;
     const k = b.d > a.d ? clamp((d - a.d) / (b.d - a.d), 0, 1) : 0;
-    return { x: a.x + (b.x - a.x) * k, z: a.z + (b.z - a.z) * k, yaw: Math.atan2(b.x - a.x, b.z - a.z) };
+    return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, z: a.z + (b.z - a.z) * k, yaw: Math.atan2(b.x - a.x, b.z - a.z), grade: b.d > a.d ? (b.y - a.y) / (b.d - a.d) : 0 };
   }
   /** Where along the line this place is, and how far beside it. Looks only between `from` and `to`, m. */
   near(x: number, z: number, from = 0, to = Infinity): { d: number; off: number } {
@@ -61,6 +65,9 @@ export class Track {
   }
 }
 
+/** What a metre of each kind of road counts when looking for the quickest way. */
+const COST = { avenue: 1, street: 1.15, road: 1.15, motorway: 0.55, ramp: 0.9 } as const;
+
 /** The streets as a network: where a car is, and the quickest way to somewhere else. */
 export class Net {
   readonly pieces: readonly Piece[];
@@ -68,7 +75,7 @@ export class Net {
 
   constructor(pieces: readonly Piece[]) {
     this.pieces = pieces;
-    for (const p of pieces) this.next.set(p, pieces.filter((q) => q.from.i === p.to.i && q.from.j === p.to.j && q.dir !== (p.dir + 2) % 4));
+    for (const p of pieces) this.next.set(p, pieces.filter((q) => q.from.i === p.to.i && q.from.j === p.to.j && q !== p.twin));
   }
 
   /** The street between two neighbouring junctions. */
@@ -79,17 +86,16 @@ export class Net {
   }
 
   /** The lane next to this place. One that goes the car's way is preferred. */
-  locate(x: number, z: number, yaw: number): Spot {
+  locate(x: number, z: number, yaw: number, y?: number): Spot {
     let best = Infinity;
     let where: Spot | null = null;
     for (const p of this.pieces) {
-      const dx = x - p.x;
-      const dz = z - p.z;
-      const s = clamp(dx * p.fx + dz * p.fz, 0, p.len);
-      const turned = 6 * (1 - Math.cos(yaw - Math.atan2(p.fx, p.fz)));
+      if (beyond(p, x, z, best + 8)) continue;
+      const s = clamp(on(p, x, z).s, 0, p.len);
       for (const left of p.road.lanes) {
         const q = at(p, s, left);
-        const d = Math.hypot(q.x - x, q.z - z) + turned;
+        // On a bridge the road below is not the right one.
+        const d = Math.hypot(q.x - x, q.z - z) + 6 * (1 - Math.cos(yaw - q.yaw)) + (y === undefined ? 0 : 4 * Math.max(0, Math.abs(y - q.y) - 1.5));
         if (d < best) {
           best = d;
           where = spot(p, s, left);
@@ -109,7 +115,7 @@ export class Net {
     const reach = (p: Piece, before: number): void => {
       for (const q of this.next.get(p)!) {
         const t = turn(p, q);
-        const c = before + (t === 'ahead' ? 26 : t === 'left' ? 34 : 52);
+        const c = before + (p.road.kind === 'motorway' ? 18 : t === 'ahead' ? 26 : t === 'left' ? 34 : 52);
         if (done.has(q) || c >= (cost.get(q) ?? Infinity)) continue;
         cost.set(q, c);
         back.set(q, p);
@@ -123,7 +129,7 @@ export class Net {
       open.delete(p!);
       done.add(p!);
       if (p === to.piece) break;
-      reach(p!, cost.get(p!)! + p!.len * (p!.road.kind === 'avenue' ? 1 : 1.15));
+      reach(p!, cost.get(p!)! + p!.len * COST[p!.road.kind]);
     }
     const out: Piece[] = [to.piece];
     for (let p = back.get(to.piece); p; p = back.get(p)) {
@@ -140,19 +146,23 @@ export class Net {
     let left = from.left;
     let index = from.piece.road.lanes.indexOf(from.left);
     if (index < 0) index = 0;
-    t.add(from.x, from.z);
+    t.add(from.x, from.z, from.y);
     way.forEach((p, i) => {
       const q = way[i + 1];
       const start = i === 0 ? from.s : 0;
       const end = q ? p.len : to.s;
       const kind = q ? turn(p, q) : 'ahead';
-      const out = q ? lane(p, kind, index) : index;
+      // Where the way gets narrower or leaves the motorway, the left lane goes on.
+      const out = q ? (kind === 'ahead' && q.road.lanes.length < p.road.lanes.length ? 0 : lane(p, kind, index)) : index;
       const goal = q ? p.road.lanes[out]! : to.left;
       const line = (s: number, l: number): void => {
         const v = at(p, s, l);
-        t.add(v.x, v.z);
+        t.add(v.x, v.z, v.y);
       };
-      if (Math.abs(goal - left) > 0.1) {
+      if (p.path) {
+        const n = Math.ceil((end - start) / 6);
+        for (let k = 0; k < n; k++) line(start + ((end - start) * k) / n, left + (goal - left) * clamp((k / n - 0.2) / 0.35, 0, 1));
+      } else if (Math.abs(goal - left) > 0.1) {
         line(start + (end - start) * 0.2, left);
         line(start + (end - start) * 0.55, goal);
       }
@@ -163,16 +173,16 @@ export class Net {
       if (kind !== 'ahead') {
         const a = at(p, p.len, goal);
         const c = at(q, 0, next);
-        const b = p.fx !== 0 ? { x: c.x, z: a.z } : { x: a.x, z: c.z };
-        const far = at(q, 0, (kind === 'left' ? -1 : 1) * (q.road.half + 2));
-        t.bends.push({ d: t.length, left: kind === 'left', ...(p.fx !== 0 ? { x: far.x, z: a.z } : { x: a.x, z: far.z }) });
+        const b = corner(a, p, c, q);
+        const far = corner(a, p, at(q, 0, (kind === 'left' ? -1 : 1) * (q.road.half + 2)), q);
+        t.bends.push({ d: t.length, left: kind === 'left', ...far, y: a.y });
         for (let k = 1; k < 8; k++) {
           const [u, v] = [1 - k / 8, k / 8];
-          t.add(u * u * a.x + 2 * u * v * b.x + v * v * c.x, u * u * a.z + 2 * u * v * b.z + v * v * c.z);
+          t.add(u * u * a.x + 2 * u * v * b.x + v * v * c.x, u * u * a.z + 2 * u * v * b.z + v * v * c.z, a.y + (c.y - a.y) * v);
         }
       }
       const c = at(q, 0, next);
-      t.add(c.x, c.z);
+      t.add(c.x, c.z, c.y);
       left = next;
       index = into;
     });

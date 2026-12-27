@@ -21,7 +21,7 @@ export class JobList {
       const best = this.progress.best(j.key);
       const got = this.progress.starsOf(j.id);
       const how = !j.fits ? 'Needs a smaller vehicle' : best ? said(j, best.best) : got ? 'New for this vehicle' : 'Not done yet';
-      const b = el('button', 'job', `${badge(j.kind)}<span><strong>${j.name}</strong><small>${how}</small></span>${stars(got)}<em>${!j.fits ? '' : j === wanted ? 'On the way' : 'Show way'}</em>`);
+      const b = el('button', 'job', `${badge(j.kind)}<span><strong>${j.name}</strong><small>${j.area ? `${j.area}. ` : ''}${how}</small></span>${stars(got)}<em>${!j.fits ? '' : j === wanted ? 'On the way' : 'Show way'}</em>`);
       b.setAttribute('aria-pressed', String(j === wanted));
       b.disabled = !j.fits;
       b.onclick = () => this.onGuide(j);

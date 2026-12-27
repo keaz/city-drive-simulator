@@ -126,6 +126,26 @@ test('parking needs the whole car in the bay, straight and at a stop', () => {
   assert.deepEqual((run.result as Result | null)?.goals, [true, false, true]);
 });
 
+test('skills add up in a chain that is paid after a calm moment, and a crash takes it', () => {
+  const p = net.between([2, 1], [2, 2]);
+  const skills = new Skills();
+  const fast = { ...still({ x: 0, z: 0, yaw: 0 }), speed: 30, forwardSpeed: 30, vx: 0, vz: 30, odometer: 0 };
+  const slow = { ...fast, speed: 10, forwardSpeed: 10, vz: 10 };
+  const drive = (seconds: number, me: typeof fast): number => {
+    let coins = 0;
+    for (let i = 0; i < seconds * 60; i++) for (const e of skills.step(1 / 60, me, [], p, 0, false, false)) coins += e.coins;
+    return coins;
+  };
+  assert.equal(drive(7.6, fast), 0, 'nothing is paid while the chain grows');
+  assert.deepEqual({ ...skills.chain, left: 0 }, { name: 'Speed', points: 225, times: 3, left: 0 });
+  assert.equal(drive(2.8, slow), 0);
+  assert.equal(drive(0.3, slow), 34, '225 points three times, 20 points for a coin');
+  assert.equal(skills.chain, null);
+  drive(7.6, fast);
+  skills.crash(0);
+  assert.equal(drive(5, slow), 0);
+});
+
 test('a close pass pays once, a crash cancels it', () => {
   const p = net.between([2, 1], [2, 2]);
   const pass = (gap: number, crash: boolean): number => {
@@ -137,7 +157,7 @@ test('a close pass pays once, a crash cancels it', () => {
       if (crash && i === 60) skills.crash(me.odometer);
       for (const e of skills.step(1 / 60, me, [other], p, 0)) coins += e.coins;
     }
-    return coins;
+    return coins + (skills.bank()?.coins ?? 0);
   };
   assert.equal(pass(0.5, false), 5);
   assert.equal(pass(1.4, false), 0);

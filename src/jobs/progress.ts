@@ -125,6 +125,18 @@ export class Progress {
     this.save();
     return { coins, stars, record: record || !old, level: this.level > before ? this.level : null };
   }
+  /** A feat on the open road, where more is better. Every new star pays. */
+  feat(id: string, stars: number, value: number): { coins: number; record: boolean; level: number | null } {
+    const old = this.best(id);
+    const before = this.level;
+    const coins = Math.max(0, stars - this.starsOf(id)) * 75;
+    const record = !old || value > old.best;
+    if (!coins && !record) return { coins: 0, record: false, level: null };
+    this.note(id, { stars: Math.max(stars, old?.stars ?? 0), best: record ? value : old.best });
+    this.data.coins += coins;
+    this.save();
+    return { coins, record: record && !!old, level: this.level > before ? this.level : null };
+  }
   earn(coins: number): void {
     if (coins <= 0) return;
     this.data.coins += coins;

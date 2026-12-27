@@ -32,7 +32,7 @@ export class Reflections {
         { depthTest: false, depthWrite: false, uniforms: { tMap: { value: this.sheet.texture } } },
       ),
     );
-    this.cube = new THREE.CubeCamera(0.3, 3500, this.target);
+    this.cube = new THREE.CubeCamera(0.3, 420, this.target);
     this.cube.coordinateSystem = renderer.coordinateSystem;
     this.cube.updateCoordinateSystem();
     this.uniform = { value: this.target.texture };

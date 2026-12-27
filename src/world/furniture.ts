@@ -8,12 +8,16 @@ import { at, buildPieces, signal, type Lamp, type Piece } from './lanes.ts';
 import { BAYS, CORNER, KERB_H, STOP_LINE, type CityLayout } from './layout.ts';
 import { Reach, scatter, type Placement } from './scatter.ts';
 import type { ShopSpot } from './shops.ts';
+import type { Things } from './lots.ts';
 import { buildTrees, bush, CROWN, hedge, hedgeCore, hedgeMaterial, LEAF, leafMaterial, tuft, type LeafSheet, type Tree } from './trees.ts';
 
 export interface ParkedSpot {
   x: number;
   z: number;
   yaw: number;
+  /** Outside the centre: height and climb per metre. */
+  y?: number;
+  grade?: number;
 }
 
 /** A marked parking bay with no car in it. */
@@ -45,6 +49,9 @@ export async function buildStreet(
   leaves: LeafSheet,
   shops: readonly ShopSpot[],
   pause: () => Promise<void>,
+  /** Everything of this kind outside the centre. */
+  more?: Things,
+  far?: THREE.Object3D,
 ): Promise<Street> {
   const group = new THREE.Group();
   const pieces = buildPieces(c);
@@ -66,6 +73,7 @@ export async function buildStreet(
   const grasses: Placement[] = [];
   const shrubs: Placement[] = [];
   const keepLeft: Placement[] = [];
+  const woods: Tree[] = [];
   const blockAt = (x: number, z: number) => c.blocks.find((b) => x > b.rect.x0 && x < b.rect.x1 && z > b.rect.z0 && z < b.rect.z1);
   const tint = (): THREE.Color => new THREE.Color().setHSL(rng.range(0.17, 0.3), rng.range(0.1, 0.55), rng.range(0.78, 0.95), THREE.LinearSRGBColorSpace);
   const plant = (x: number, z: number, scale: number, shape: number): void => {
@@ -89,7 +97,8 @@ export async function buildStreet(
       const under = at(p, s, h - (big ? 1.6 : 1.1));
       plan.lamps.push({ ...under, r: big ? 17 : 14, k: big ? 1 : 0.85 });
     }
-    const use = blockAt(...(Object.values(at(p, p.len / 2, h + 8)) as [number, number]))?.use;
+    const beside = at(p, p.len / 2, h + 8);
+    const use = blockAt(beside.x, beside.z)?.use;
     const every = use === 'homes' || use === 'park' || big ? 13.5 : 31;
     for (let s = first + (big ? 9 : 10); s < p.len - 8; s += every) {
       if (rng.chance(0.13)) continue;
@@ -239,8 +248,32 @@ export async function buildStreet(
       }
   }
 
+  if (more) {
+    const far = new Rng(77);
+    const tone = (): THREE.Color => new THREE.Color().setHSL(far.range(0.17, 0.3), far.range(0.1, 0.55), far.range(0.78, 0.95), THREE.LinearSRGBColorSpace);
+    lampsTall.push(...more.lampsTall);
+    lampsLow.push(...more.lampsLow);
+    for (const l of more.lights) plan.lamps.push({ x: l.x, z: l.z, r: l.r ?? (l.tall ? 17 : 14), k: l.tall ? 1 : 0.85 });
+    for (const l of [...more.lampsTall, ...more.lampsLow]) colliders.add({ kind: 'post', x: l.x, z: l.z, r: 0.13, low: l.y - 1, high: l.y + 8 });
+    for (const w of [...more.trees, ...more.woods]) {
+      plan.crowns.push({ x: w.x, z: w.z, r: CROWN[w.shape]! * (w.scale ?? 1) * 1.12 });
+      colliders.add({ kind: 'post', x: w.x, z: w.z, r: 0.2, low: w.y - 1, high: w.y + 6 });
+    }
+    trees.push(...more.trees.map((w) => ({ ...w, color: tone() })));
+    woods.push(...more.woods.map((w) => ({ ...w, color: tone() })));
+    hedges.push(...more.hedges.map((h) => ({ ...h, color: tone() })));
+    grates.push(...more.grates);
+    benches.push(...more.benches);
+    poles.push(...more.poles);
+    heads.push(...more.heads);
+    for (const h of more.poles) colliders.add({ kind: 'post', x: h.x, z: h.z, r: 0.09, low: h.y - 1, high: h.y + 3 });
+    parking.push(...more.parking);
+    bays.push(...more.bays);
+  }
   await pause();
   group.add(buildTrees(trees, leaves));
+  if (woods.length) group.add(buildTrees(woods, leaves, 760));
+  if (more) group.add(containers(more));
   await pause();
   const low = leafMaterial(leaves, [0, 110, 135]);
   const round = leafMaterial(leaves, [0, 110, 135], 0.9); // bushes are too small to shade themselves well
@@ -279,12 +312,12 @@ export async function buildStreet(
   const lampGlow = plain(
     'lamp',
     'void main(){ gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
-    'uniform float uNight; void main(){ gl_FragColor = vec4(mix(vec3(0.5), vec3(26.0, 19.0, 11.5), uNight), 0.0); }',
+    'uniform float uLamps; void main(){ gl_FragColor = vec4(mix(vec3(0.5), vec3(26.0, 19.0, 11.5), uLamps), 0.0); }',
     { side: THREE.DoubleSide },
   );
   for (const [list, hgt, reach] of [[lampsTall, 9.2, 1.7], [lampsLow, 7, 1.15]] as const) {
     const m = lampModel(hgt, reach);
-    group.add(scatter(m.pole, metal, list), scatter(m.glow, lampGlow, list, { cast: false }));
+    group.add(scatter(m.pole, metal, list, { cell: 220, reach: 480 }), scatter(m.glow, lampGlow, list, { cast: false, cell: 380 }));
   }
 
   const bin = new GeoBuilder();
@@ -429,7 +462,7 @@ export async function buildStreet(
         c = mix(c, vec3(0.96), smoothstep(0.3, 0.29, length((p - vec2(0.5, 0.58)) * vec2(1.0, 1.7))));
         float t = step(abs(p.y - 0.2), 0.02) * step(abs(p.x - 0.5), 0.34) + step(abs(p.y - 0.13), 0.01) * step(abs(p.x - 0.5), 0.24);
         c = mix(c, vec3(1.0), min(t, 1.0)); c *= c;
-        color = c * 0.6; glow = c * mix(0.25, 1.7, uNight); }`,
+        color = c * 0.6; glow = c * mix(0.25, 1.7, uLamps); }`,
     }), shelters, { cast: false, small: true }),
   );
 
@@ -483,11 +516,27 @@ export async function buildStreet(
   };
   updateSignals(0);
   const reach = new Reach(group);
+  if (far) reach.add(far);
   const update = (time: number, x: number, z: number): void => {
     updateSignals(time);
     reach.update(x, z);
   };
   return { group, parking, bays, pieces, update };
+}
+/** Containers in the harbour, painted and ribbed. */
+function containers(t: Things): THREE.Group {
+  const g = new GeoBuilder();
+  g.box(0, 0, 0, 12.19, 2.56, 2.44);
+  const tones = [[0.36, 0.06, 0.03], [0.03, 0.12, 0.27], [0.05, 0.2, 0.12], [0.5, 0.24, 0.03], [0.4, 0.4, 0.39], [0.2, 0.07, 0.1]].map(([r, gr, b]) => new THREE.Color(r, gr, b));
+  const m = lit({
+    key: 'container',
+    rough: 0.55,
+    surface: `{ float run = abs(G.x) > 0.5 ? vWPos.z : vWPos.x, px = fwidth(run), rib = sin(run * 22.0), show = smoothstep(0.12, 0.03, px) * step(abs(G.y), 0.5);
+      color *= (1.0 - 0.22 * show * smoothstep(0.2, -0.6, rib)) * (0.75 + 0.45 * fbm(vWPos.xz * 0.5 + vWPos.y));
+      color = mix(color, vec3(0.12, 0.05, 0.025), 0.7 * smoothstep(0.62, 0.8, fbm(vec2(run * 1.3, vWPos.y * 1.1) + 5.0)));
+      N = normalize(G + (abs(G.x) > 0.5 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)) * cos(run * 22.0) * 0.4 * show); }`,
+  });
+  return scatter(g.build(), m, t.stacks.flatMap((s, i) => Array.from({ length: s.high }, (_, k) => ({ x: s.x, y: s.y + k * 2.58, z: s.z, yaw: 0, color: tones[(s.tone + k * 2 + i) % 6]! }))), { cell: 260 });
 }
 const ON = [new THREE.Color(9, 0.35, 0.12), new THREE.Color(9, 3.4, 0.2), new THREE.Color(0.25, 7.5, 2.6)];
 const OFF = [new THREE.Color(0.05, 0.008, 0.006), new THREE.Color(0.05, 0.026, 0.006), new THREE.Color(0.006, 0.04, 0.02)];

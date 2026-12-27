@@ -15,7 +15,8 @@ export const STOP_LINE = 5.2;
 /** Parking bays on small streets: where they start from each end of a piece, length, width, and their middle from the road's. */
 export const BAYS = { from: 9, len: 6.2, wide: 2.45, left: 4.75 } as const;
 
-export type RoadKind = 'avenue' | 'street';
+/** Outside the centre: `road` has two lanes and no bays, `motorway` is one direction, `ramp` leads to it. */
+export type RoadKind = 'avenue' | 'street' | 'road' | 'motorway' | 'ramp';
 /** Where a road runs: 'z' roads sit at a fixed x and run along z. */
 export type Axis = 'x' | 'z';
 
@@ -28,6 +29,8 @@ export interface Road {
   walk: number;
   /** Distance of each lane's middle from the road's middle, outer lane first. */
   lanes: readonly number[];
+  /** Outside the centre: speed limit, m/s. */
+  limit?: number;
 }
 
 export interface Rect {

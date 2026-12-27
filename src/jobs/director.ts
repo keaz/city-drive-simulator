@@ -1,15 +1,17 @@
 import type { Sound } from '../ui/audio.ts';
-import { COLOURS } from '../ui/icons.ts';
+import { COLOURS, stars } from '../ui/icons.ts';
 import { JobPanel, type Task } from '../ui/jobPanel.ts';
 import type { Traffic } from '../traffic/traffic.ts';
-import type { CarPhysics } from '../vehicle/physics.ts';
+import { CarPhysics } from '../vehicle/physics.ts';
 import type { Vehicle } from '../vehicle/vehicles.ts';
+import { type Done, type Feat, Feats, fitFeat, KINDS, TONES, UNITS } from './feats.ts';
+import { Field, type Like } from './field.ts';
 import type { Ghost } from './ghost.ts';
 import type { Markers, Scene } from './markers.ts';
 import { clock, fitJob, type Job, thousands } from './plan.ts';
 import type { Progress } from './progress.ts';
 import { type Net, spot, type Spot, type Track } from './route.ts';
-import { inBay, inRing, type Note, Run } from './run.ts';
+import { inBay, inRing, type Note, nth, Run } from './run.ts';
 import { Skills } from './skills.ts';
 
 /** A dot on the map. `pin` keeps it at the edge when it is too far away. */
@@ -24,6 +26,9 @@ export interface Mark {
 
 interface Parts {
   list: readonly Job[];
+  feats: readonly Feat[];
+  /** Is the braking line wanted? */
+  line: () => boolean;
   net: Net;
   progress: Progress;
   markers: Markers;
@@ -48,9 +53,19 @@ export class Jobs {
   readonly net: Net;
   private readonly p: Parts;
   private readonly skills = new Skills();
+  private readonly feats: Feats;
+  /** When the driver was last told about each feat ahead, and whether the panel shows a zone. */
+  private readonly told = new Map<string, number>();
+  private zone = false;
   private readonly scene: Scene = { rings: [], gates: [], bay: null, way: null };
   /** The job that runs, or is about to. */
   run: Run | null = null;
+  /** The other racers of a race. They roll out after its end. */
+  field: Field | null = null;
+  /** What the other racers drive: something like the present vehicle. */
+  private like: Like | undefined;
+  /** The player's place in the frame before. */
+  private passed = Infinity;
   /** Seconds until the start. */
   private count = 0;
   private waited = 0;
@@ -63,11 +78,14 @@ export class Jobs {
   private track: Track | null = null;
   private along = 0;
   private astray = 0;
+  /** The way on the road is the whole course of the race, from its start. */
+  private course = false;
   onTraffic: () => void = () => undefined;
 
   constructor(parts: Parts) {
     this.p = parts;
     this.list = parts.list;
+    this.feats = new Feats(parts.feats);
     this.net = parts.net;
     parts.panel.onAgain = () => this.again();
     parts.panel.onNext = () => this.next();
@@ -78,8 +96,16 @@ export class Jobs {
   fit(v: Vehicle): void {
     const { goal } = this;
     this.list = this.p.list.map((j) => fitJob(j, v));
+    this.feats.list = this.p.feats.map((f) => fitFeat(f, v));
+    this.feats.reset();
     this.goal = this.list.find((j) => j.fits && j.id === goal?.id) ?? null;
+    // What the vehicle does at full throttle says how the other racers pull away.
+    const probe = new CarPhysics(v.spec);
+    for (let i = 0; i < 360; i++) probe.update(1 / 60, { throttle: 1, brake: 0, steer: 0, handbrake: false });
+    const top = Math.max(probe.speed * 1.15, (v.top / 3.6) * 0.92);
+    this.like = { top, pull: (-top / 6) * Math.log(1 - probe.speed / top), grip: Math.min(1, v.top / 310) ** 0.25 };
     this.skills.clean = v.clean;
+    this.skills.fast = Math.min(100, v.top * 0.62) / 3.6;
     this.skills.reset(this.p.car.odometer);
     this.track = null;
     this.waited = 0;
@@ -88,6 +114,16 @@ export class Jobs {
   private purse(): void {
     const { coins, level, stars, missing } = this.p.progress;
     this.p.panel.setPurse(coins, level, stars, missing);
+  }
+
+  private pay(list: readonly ({ coins: number; text: string } | null)[]): void {
+    const { progress, panel, sound } = this.p;
+    for (const e of list) {
+      if (!e) continue;
+      progress.earn(e.coins);
+      panel.tip(e.text, e.coins);
+      if (e.coins) sound.play('coin');
+    }
   }
 
   /** The brakes are held until the countdown is over. */
@@ -112,6 +148,11 @@ export class Jobs {
     const counts = job.kind === 'race' || job.kind === 'drift';
     this.over = this.goal = null;
     this.waited = 0;
+    this.pay([this.skills.bank()]);
+    this.skills.reset(car.odometer);
+    this.passed = Infinity;
+    this.feats.reset();
+    this.zone = false;
     this.run = new Run(job);
     this.track = null;
     car.tune.loose = job.kind === 'drift' ? 1 : 0;
@@ -121,7 +162,12 @@ export class Jobs {
       traffic.clearNear(job.start.x, job.start.z, 26);
     }
     if (job.kind === 'parking') traffic.tidy(job.bay.x, job.bay.z, 24);
-    if (job.kind === 'race') ghost.begin(job.key);
+    if (job.kind === 'race') {
+      ghost.begin(job.key, job.start.y);
+      traffic.clear();
+      this.field = new Field(this.net, job, this.like);
+      traffic.invite(this.field.racers);
+    }
     panel.close();
     this.count = counts ? 3 : 0;
     if (!counts) this.p.sound.play('go');
@@ -137,6 +183,8 @@ export class Jobs {
   }
   private stop(): void {
     this.run = null;
+    this.field = null;
+    this.p.traffic.invite([]);
     this.count = 0;
     this.armed = false;
     this.track = null;
@@ -144,6 +192,7 @@ export class Jobs {
     this.p.ghost.hide();
     this.p.panel.setCount('');
     this.p.panel.setTask(null);
+    this.pay([this.skills.bank()]);
     this.skills.reset(this.p.car.odometer);
     this.onTraffic();
   }
@@ -182,15 +231,28 @@ export class Jobs {
     const first = !progress.best(job.key);
     const reward = progress.finish(job, r);
     if (job.kind === 'race' && reward.record) ghost.keep();
+    const { field } = this;
+    const order = field && r.ok ? field.order('You') : [];
     this.stop();
+    if (field && r.ok) {
+      this.field = field;
+      this.p.traffic.invite(field.racers);
+    }
     this.over = { job, time: 0 };
-    panel.end(job, r, { ...reward, record: reward.record && !first }, this.list.filter((j) => j.level > before && j.level <= progress.level).length, !!this.other());
+    panel.end(job, r, { ...reward, record: reward.record && !first }, this.list.filter((j) => j.level > before && j.level <= progress.level).length, !!this.other(), order);
     sound.play(reward.level ? 'level' : r.ok ? 'win' : 'fail');
   }
 
+  /** The vehicle broke a fence, a sign or a bale. */
+  smash(): void {
+    if (!this.run || this.run.job.kind === 'race') this.skills.add('Smash', 40);
+  }
   crash(v: number): void {
-    if (!this.run) this.skills.crash(this.p.car.odometer);
-    else if (!this.held) this.note(this.run.crash(v));
+    if (!this.run || this.run.job.kind === 'race') {
+      if (this.skills.open) this.p.panel.tip('Crash: skill chain lost');
+      this.skills.crash(this.p.car.odometer);
+    }
+    if (this.run && !this.held) this.note(this.run.crash(v));
   }
   private note(notes: readonly Note[]): void {
     const { run, p } = this;
@@ -208,7 +270,7 @@ export class Jobs {
 
   /** One frame of driving. */
   update(dt: number, time: number): void {
-    const { car, panel, sound, ghost } = this.p;
+    const { car, panel, sound, ghost, traffic } = this.p;
     const { run } = this;
     if (run && this.count > 0) {
       const old = Math.ceil(this.count);
@@ -218,21 +280,39 @@ export class Jobs {
       if (this.count <= 0) sound.play('go');
       else if (now < old) sound.play('count');
       panel.setCount(now > 0 ? String(now) : '');
+      this.field?.step(dt, car, false);
       panel.setTask(run.job, this.task(run));
     } else if (run) {
+      const { field } = this;
+      if (field) {
+        field.step(dt, car);
+        run.place = [field.place, field.racers.length + 1];
+        if (field.place < this.passed && this.passed !== Infinity) this.skills.add('Overtake', 150);
+        this.passed = field.place;
+        this.pay(this.skills.step(dt, car, traffic.positions(), run.job.start.piece, time, false, false));
+      }
       this.note(run.step(dt, car));
       if (this.run) {
         if (run.job.kind === 'race') ghost.step(run.time, car);
         panel.setTask(run.job, this.task(run));
       }
     } else this.free(dt, time);
+    panel.setChain(!this.run || (this.run.job.kind === 'race' && !this.held) ? this.skills.chain : null);
     this.lead(dt);
     this.show(time);
   }
 
   private free(dt: number, time: number): void {
-    const { car, panel, progress, sound, traffic } = this.p;
+    const { car, panel, progress, traffic } = this.p;
     if (this.over && (this.over.time += dt) > 9 && car.speed > 3) this.dismiss();
+    // The racers roll out, and leave once nobody looks.
+    if (this.field) {
+      this.field.step(dt, car);
+      if (!this.over && this.field.racers.every((r) => Math.hypot(r.x - car.x, r.z - car.z) > 120 || r.v < 0.1)) {
+        this.field = null;
+        traffic.invite([]);
+      }
+    }
     let best = Infinity;
     let near: Job | null = null;
     for (const j of this.list) {
@@ -255,12 +335,40 @@ export class Jobs {
     }
     if (this.goal && inside && near === this.goal) this.goal = null;
 
-    const here = this.net.locate(car.x, car.z, car.yaw).piece;
-    for (const e of this.skills.step(dt, car, traffic.positions(), here, time, traffic.siren)) {
-      progress.earn(e.coins);
-      panel.tip(e.text, e.coins);
-      if (e.coins) sound.play('coin');
+    const here = this.net.locate(car.x, car.z, car.yaw, car.level).piece;
+    this.pay(this.skills.step(dt, car, traffic.positions(), here, time, traffic.siren));
+
+    // --- Feats on the open road.
+    for (const d of this.feats.step(dt, car)) this.feat(d);
+    const z = this.feats.inside;
+    car.tune.loose = z?.feat.kind === 'slide' ? 1 : 0;
+    if (z) {
+      const next = z.feat.goals.find((g) => z.value < g);
+      panel.setTask({ kind: z.feat.kind === 'slide' ? 'drift' : 'race', name: z.feat.name }, { line: next ? `Next star at ${thousands(next)}` : 'All stars reached', main: thousands(Math.round(z.value)), side: UNITS[z.feat.kind], hot: false });
+    } else if (this.zone) panel.setTask(null);
+    this.zone = !!z;
+    for (const f of this.feats.list) {
+      const g = f.start;
+      const [dx, dz] = [g.x - car.x, g.z - car.z];
+      const d = Math.hypot(dx, dz);
+      if (!f.fits || z || d > 190 || d < 60 || car.speed < 5 || time - (this.told.get(f.id) ?? -99) < 25) continue;
+      if ((dx * car.vx + dz * car.vz) / (d * car.speed) < 0.9 || Math.sin(g.yaw) * car.vx + Math.cos(g.yaw) * car.vz < 0.7 * car.speed) continue;
+      this.told.set(f.id, time);
+      const have = progress.starsOf(f.id);
+      panel.tip(`${KINDS[f.kind]} ahead${have < 3 ? `: ${thousands(f.goals[have]!)} ${UNITS[f.kind]} for ${have ? 'the next' : 'a'} star` : ''}`);
     }
+  }
+  private feat(d: Done): void {
+    const { progress, panel, sound } = this.p;
+    const f = d.feat;
+    if (d.value === null) {
+      panel.tip(`${f.name}: not finished`);
+      return;
+    }
+    const got = progress.feat(f.id, d.stars, d.value);
+    panel.tip(`${f.name}: ${thousands(d.value)} ${UNITS[f.kind]} ${stars(d.stars)}${got.record ? ' <em>New best</em>' : ''}`, got.coins);
+    if (got.level) panel.tip(`Level ${String(got.level)}`);
+    sound.play(got.level ? 'level' : got.coins ? 'win' : 'gate');
   }
 
   private task(run: Run): Task {
@@ -275,9 +383,8 @@ export class Jobs {
       return { line: d ? `${many}${d.shop}, ${String(Math.max(0, Math.round(left / 10) * 10))} m` : '', main: time, side: `Goods <b>${String(Math.round(run.whole * 100))}%</b>`, hot: hot || run.whole < 0.5 };
     }
     if (j.kind === 'race') {
-      const medal = [2, 1, 0].find((i) => run.time <= j.times[i]!) ?? 0;
-      const rest = j.times[medal]! - run.time;
-      return { line: `${['Bronze', 'Silver', 'Gold'][medal]!} for another ${rest < 10 ? rest.toFixed(1) : String(Math.ceil(rest))} s`, main: `${clock(run.time)}.${String(Math.floor((run.time * 10) % 10))}`, side: `Gate <b>${String(run.next)}/${String(j.gates.length)}</b>`, hot };
+      const [place, of] = run.place ?? [(this.field?.racers.length ?? 0) + 1, (this.field?.racers.length ?? 0) + 1];
+      return { line: `${clock(run.time)}.${String(Math.floor((run.time * 10) % 10))} of ${clock(j.limit)}`, main: `${nth(place)}<small>/${String(of)}</small>`, side: `Gate <b>${String(run.next)}/${String(j.gates.length)}</b>`, hot };
     }
     if (j.kind === 'drift') {
       const next = j.scores.find((v) => run.score < v);
@@ -294,7 +401,7 @@ export class Jobs {
     if (j.kind === 'delivery') return j.drops[run.next]?.spot ?? null;
     if (j.kind === 'race') {
       const g = j.gates[run.next];
-      return g ? this.net.locate(g.x, g.z, g.yaw) : null;
+      return g ? this.net.locate(g.x, g.z, g.yaw, g.y) : null;
     }
     return null;
   }
@@ -312,9 +419,10 @@ export class Jobs {
       this.astray = off > 11 ? this.astray + dt : 0;
       if (this.astray < 0.8) return;
     }
-    const from = this.net.locate(car.x, car.z, car.yaw);
+    const from = this.net.locate(car.x, car.z, car.yaw, car.level);
     // A race shows its whole course, unless the car has left it.
-    this.track = j?.kind === 'race' && this.astray === 0 ? this.net.track(j.way, j.start, spot(j.way.at(-1)!, Math.min(j.way.at(-1)!.len, j.start.s + 8))) : this.net.lead(from, to);
+    this.course = j?.kind === 'race' && this.astray === 0;
+    this.track = this.course && j?.kind === 'race' ? this.net.track(j.way, j.start, spot(j.way.at(-1)!, Math.min(j.way.at(-1)!.len, j.start.s + 8))) : this.net.lead(from, to);
     this.along = this.astray = 0;
   }
 
@@ -332,6 +440,14 @@ export class Jobs {
         const dim = !j.fits || (progress.starsOf(j.id) === 3 && j !== this.goal);
         scene.rings.push({ ...j.start, kind: j.kind, strength: (dim ? 0.45 : 1) * Math.min(1, (SIGHT - d) / 80), fill: inRing(car, j.start) ? this.waited / WAIT : 0 });
       }
+    if (!run)
+      for (const f of this.feats.list) {
+        const inside = this.feats.inside?.feat === f;
+        for (const g of inside ? [f.end!] : [f.start]) {
+          const d = Math.hypot(g.x - car.x, g.z - car.z);
+          if (d < SIGHT) scene.gates.push({ gate: g, strength: (!f.fits || progress.starsOf(f.id) === 3 ? 0.5 : 1) * Math.min(1, (SIGHT - d) / 80), last: inside, tone: TONES[f.kind] });
+        }
+      }
     else if (run.job.kind === 'delivery') {
       const d = run.job.drops[run.next]?.spot;
       if (d) scene.rings.push({ ...d, kind: 'delivery', strength: 1, fill: 0 });
@@ -341,7 +457,34 @@ export class Jobs {
     } else if (run.job.kind === 'parking') scene.bay = { ...run.job.bay, good: inBay(car, run.job.bay) };
     const kind = run?.job.kind ?? this.goal?.kind;
     scene.way = this.track && kind ? { track: this.track, from: this.along, to: this.track.length - 5, kind } : null;
+    // The braking line: amber and red where the car is too fast for what comes, measured by the best racer.
+    const { field } = this;
+    if (scene.way && run && field && this.course && this.p.line()) {
+      const v = car.speed;
+      scene.way.heat = (d) => (v / (field.guide * field.limit(d)) - 0.96) / 0.16;
+    }
     markers.draw(scene, time, car);
+  }
+
+  /** What a step back in time must bring back, apart from the vehicle. */
+  save(): unknown {
+    return { run: this.run, state: this.run?.save(), field: this.field, racers: this.field?.save(), along: this.along };
+  }
+  /** Can the game go back to this moment? Not into another job, and not out of a finished one. */
+  same(from: unknown): boolean {
+    return (from as { run: Run | null }).run === this.run && !this.held;
+  }
+  load(from: unknown): void {
+    const s = from as { run: Run | null; state: unknown; field: Field | null; racers: unknown; along: number };
+    const { run } = this;
+    run?.load(s.state);
+    if (this.field && s.field === this.field) this.field.load(s.racers);
+    if (run?.job.kind === 'race') this.p.ghost.cut(run.time);
+    this.skills.reset(this.p.car.odometer);
+    this.feats.reset();
+    this.along = s.along;
+    this.astray = 0;
+    this.passed = Infinity;
   }
 
   /** For the map. */
@@ -354,6 +497,7 @@ export class Jobs {
     } else
       for (const j of this.list)
         if (this.p.progress.open(j)) marks.push({ x: j.start.x, z: j.start.z, colour: COLOURS[j.kind], done: !j.fits || this.p.progress.starsOf(j.id) === 3, pin: j === this.goal });
+    if (!run) for (const f of this.feats.list) marks.push({ x: f.start.x, z: f.start.z, colour: TONES[f.kind], done: !f.fits || this.p.progress.starsOf(f.id) === 3, pin: false });
     const kind = run?.job.kind ?? this.goal?.kind;
     return { marks, way: track && kind ? { points: track.points, from: this.along, colour: COLOURS[kind] } : null };
   }

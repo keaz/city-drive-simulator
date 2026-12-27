@@ -3,7 +3,7 @@ import { Bake } from './core/bake.ts';
 import { RAYS, SMALL } from './core/layers.ts';
 import { shared } from './core/light.ts';
 import { OVERLAY, plain } from './core/lit.ts';
-import { pictureProgress, picturesLoaded } from './core/pictures.ts';
+import { loadLate, pictureProgress, picturesLoaded } from './core/pictures.ts';
 import { Post } from './core/post.ts';
 import { Reflections } from './core/reflections.ts';
 import { clamp } from './core/rng.ts';
@@ -12,7 +12,9 @@ import { Sky } from './core/sky.ts';
 import { Jobs } from './jobs/director.ts';
 import { Ghost } from './jobs/ghost.ts';
 import { Markers } from './jobs/markers.ts';
-import { planJobs } from './jobs/plan.ts';
+import { planFar } from './jobs/far.ts';
+import { planFeats } from './jobs/feats.ts';
+import { planJobs, sorted } from './jobs/plan.ts';
 import { Progress, type Store } from './jobs/progress.ts';
 import { Net, spot } from './jobs/route.ts';
 import { Traffic } from './traffic/traffic.ts';
@@ -32,9 +34,13 @@ import type { Signals } from './vehicle/ride.ts';
 import { vehicleOf } from './vehicle/vehicles.ts';
 import { beacon } from './vehicle/workVehicle.ts';
 import { buildCity, type City } from './world/city.ts';
-import { boxPoints, outline, overlap, overlapPost } from './world/colliders.ts';
-import { at, type Piece } from './world/lanes.ts';
-import { groundHeight } from './world/layout.ts';
+import { loadCars } from './traffic/carModels.ts';
+import { Figures } from './life/figures.ts';
+import { People } from './life/people.ts';
+import { boxPoints, meets, outline, overlap, overlapPost } from './world/colliders.ts';
+import { EDGE, WATER } from './world/land.ts';
+import { at, beyond, on, type Piece } from './world/lanes.ts';
+import { buildRain } from './world/rain.ts';
 
 interface Level {
   /** Most screen pixels per CSS pixel, and edge samples per pixel. */
@@ -49,12 +55,18 @@ interface Level {
   soft: readonly [number, number];
   /** Frames between two updates of what the car mirrors. */
   pace: number;
+  /** People on the pavements. */
+  people: number;
 }
 const LEVELS: Record<Quality, Level> = {
-  high: { pixels: 1.5, samples: 4, shadow: 2048, ao: true, blur: true, steady: true, soft: [1, 20], pace: 1 },
-  medium: { pixels: 1.1, samples: 4, shadow: 1536, ao: true, blur: true, steady: true, soft: [1, 16], pace: 2 },
-  low: { pixels: 0.8, samples: 2, shadow: 1024, ao: false, blur: false, steady: false, soft: [0, 0], pace: 3 },
+  // For a strong graphics card: every screen pixel of a fine display, finer shadows, longer mirrored rays.
+  ultra: { pixels: 2, samples: 4, shadow: 3072, ao: true, blur: true, steady: true, soft: [1, 28], pace: 1, people: 72 },
+  high: { pixels: 1.5, samples: 4, shadow: 2048, ao: true, blur: true, steady: true, soft: [1, 20], pace: 1, people: 72 },
+  medium: { pixels: 1.1, samples: 4, shadow: 1536, ao: true, blur: true, steady: true, soft: [1, 16], pace: 2, people: 48 },
+  low: { pixels: 0.8, samples: 2, shadow: 1024, ao: false, blur: false, steady: false, soft: [0, 0], pace: 3, people: 22 },
 };
+/** How far away people are still drawn in detail, m. */
+const CLOSE_PEOPLE = 24;
 /** Cars on the move for each setting. Every level of the player adds some, up to the most. */
 const TRAFFIC = [26, 58, 88];
 const MORE_CARS = 4;
@@ -82,7 +94,7 @@ function storage(): Store | null {
 
 async function start(): Promise<void> {
   const settings = loadSettings();
-  document.body.classList.toggle('night', settings.night);
+  document.body.dataset['time'] = settings.time;
   const progress = new Progress(storage());
   const garage = new Garage(progress, settings.paint);
   const jobList = new JobList(progress);
@@ -96,7 +108,7 @@ async function start(): Promise<void> {
   renderer.debug.checkShaderErrors = import.meta.env.DEV;
   renderer.setClearColor(0x000000, 0);
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(50, 1, 0.2, 4000);
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.2, 5000);
   camera.layers.enable(SMALL);
 
   // Pictures and the vehicle load while the city is built.
@@ -113,11 +125,13 @@ async function start(): Promise<void> {
   const show = setInterval(() => menu.progress(Math.min(0.99, 0.15 * pictureProgress() + 0.08 * parts + 0.6 * translated())), 80);
   let level = LEVELS[settings.quality];
   const sky = new Sky();
+  void sky.prepare(settings.time, settings.weather);
   const live = new Reflections(renderer, scene, 256);
   const fleet = new Fleet(live.uniform);
   const [, city] = await Promise.all([
     fleet.show(vehicleOf(progress.vehicle)).then(step),
     buildCity(Math.min(16, renderer.capabilities.getMaxAnisotropy()), pause).then(step),
+    loadCars(),
   ]);
   scene.add(sky.dome, city.group, fleet.group);
   /** Paint and wheels are for the sports car; it gets them whenever it is taken out. */
@@ -131,24 +145,41 @@ async function start(): Promise<void> {
   garage.onPaint = (i) => menu.set('paint', i);
   dress();
   await pause();
-  const traffic = new Traffic(city.street.pieces, city.layout, city.street.parking);
+  const traffic = new Traffic(city.pieces, city.street.parking);
   scene.add(traffic.group);
+  const people = new People(city.pieces, city.colliders);
+  /** Their shapes come after the start, so nobody waits for them. */
+  let figures: Figures | null = null;
+  const upright = new THREE.Matrix4();
+  const showPeople = (): void => {
+    if (!figures) return;
+    figures.begin();
+    for (const p of people.parties)
+      for (const m of p.people) figures.put(m.who, Math.hypot(m.x - camera.position.x, m.z - camera.position.z) < CLOSE_PEOPLE, upright.makeRotationY(m.yaw).setPosition(m.x, m.y, m.z), m.tone, m.phase, m.still);
+    figures.end();
+  };
   const beacons = buildBeacons(city);
+  const rain = buildRain();
+  scene.add(rain);
   scene.add(beacons);
   const shadows = new SunShadows(renderer);
-  const post = new Post(renderer, { samples: level.samples, ao: level.ao, motionBlur: level.blur, steady: level.steady });
+  const post = new Post(renderer, { samples: level.samples, ao: level.ao, motionBlur: level.blur, steady: level.steady, mirror: level.soft[1] > 0 });
   await pause();
   const bake = new Bake(renderer, city.plan, city.area, 256);
 
   const car = new CarPhysics(fleet.vehicle.spec);
-  car.ground = (x, z) => groundHeight(city.layout, x, z);
+  car.ground = (x, z, y) => {
+    const f = city.outer.footing(x, z, y);
+    return f.base + f.kerb;
+  };
+  car.road = (x, z, y) => city.outer.footing(x, z, y);
   const tyres = new TyreEffects();
   scene.add(tyres.group);
   const input = new Input();
   const view = new CarCamera(camera, canvas);
-  view.blocked = (x, z) => city.colliders.solid(x, z);
-  view.touches = (x, z) => city.colliders.touches(boxPoints(x, z, 0, 0.6, 0.6));
-  const hud = new Hud(ui, city.layout);
+  view.blocked = (x, z, y) => city.colliders.solid(x, z, y);
+  view.touches = (x, z, y) => city.colliders.touches(boxPoints(x, z, 0, 0.6, 0.6), y);
+  const hud = new Hud(ui, city.layout, city.outer);
   const sound = new Sound();
   const middle = new THREE.Vector3();
   const facing = new THREE.Vector3();
@@ -157,7 +188,7 @@ async function start(): Promise<void> {
   let fresh = true;
   const place = (p: Piece, s: number, lane = p.road.lanes.length - 1): void => {
     const q = at(p, s, p.road.lanes[lane]!);
-    car.reset(q.x, q.z, Math.atan2(p.fx, p.fz));
+    car.reset(q.x, q.z, q.yaw, q.y);
     traffic.clearNear(q.x, q.z, 14);
     view.snap(car);
     tyres.lift();
@@ -167,12 +198,13 @@ async function start(): Promise<void> {
   const recover = (): void => {
     let best = Infinity;
     let where: [Piece, number, number] | null = null;
-    for (const p of city.street.pieces) {
-      const s = clamp((car.x - p.x) * p.fx + (car.z - p.z) * p.fz, 8, p.len - 12);
+    for (const p of city.pieces) {
+      if (beyond(p, car.x, car.z, best + 12)) continue;
+      const s = clamp(on(p, car.x, car.z).s, Math.min(8, p.len * 0.4), Math.max(p.len - 12, p.len * 0.5));
       p.road.lanes.forEach((off, i) => {
         const q = at(p, s, off);
-        const turned = Math.cos(car.yaw - Math.atan2(p.fx, p.fz)) < 0 ? 5 : 0;
-        const d = Math.hypot(q.x - car.x, q.z - car.z) + turned;
+        const turned = Math.cos(car.yaw - q.yaw) < 0 ? 5 : 0;
+        const d = Math.hypot(q.x - car.x, q.z - car.z) + turned + 3 * Math.max(0, Math.abs(q.y - car.level) - 2);
         if (d < best) {
           best = d;
           where = [p, s, i];
@@ -185,12 +217,17 @@ async function start(): Promise<void> {
   const home = city.street.pieces.find((p) => p.dir === 0 && p.road.index === 0 && p.from.j === 0)!;
   place(home, home.len * 0.55);
 
-  const net = new Net(city.street.pieces);
+  const net = new Net(city.pieces);
   const markers = new Markers();
   const ghost = new Ghost(() => fleet.ride.shell(), storage());
+  ghost.ground = (x, z, y) => city.outer.footing(x, z, y).base;
   scene.add(markers.group, ghost.mesh);
+  const { bays, parking } = city.street;
+  const inner = planJobs(new Net(city.street.pieces), city.shops, bays.filter((b) => !b.piece.path), parking, spot(home, home.len * 0.55));
   const jobs = new Jobs({
-    list: planJobs(net, city.shops, city.street.bays, city.street.parking, spot(home, home.len * 0.55)),
+    list: sorted([...inner, ...planFar(net, city.farShops, city.lots, bays.filter((b) => b.piece.path), parking, inner)]),
+    feats: planFeats(net),
+    line: () => settings.line,
     net, progress, markers, ghost, sound, car, traffic,
     panel: new JobPanel(ui),
     place: (q) => place(q.piece, q.s, q.piece.road.lanes.indexOf(q.left)),
@@ -199,8 +236,10 @@ async function start(): Promise<void> {
   garage.onTune = () => progress.tune(car.tune);
 
   const relight = (): void => {
-    sky.setNight(renderer, settings.night);
-    bake.light();
+    sky.set(renderer, settings.time, settings.weather);
+    shadows.aim();
+    rain.visible = settings.weather === 'rain';
+    bake.light(car.x, car.z);
     fresh = true;
   };
   let scale = 1;
@@ -217,12 +256,14 @@ async function start(): Promise<void> {
   };
   const applyLevel = (): void => {
     level = LEVELS[settings.quality];
-    post.options = { samples: level.samples, ao: level.ao, motionBlur: level.blur, steady: level.steady };
+    post.options = { samples: level.samples, ao: level.ao, motionBlur: level.blur, steady: level.steady, mirror: level.soft[1] > 0 };
     shared.uSoft.value.set(...level.soft, 1 / level.shadow);
+    city.grass.group.visible = level.soft[1] > 0;
     if (level.soft[1] > 0) camera.layers.enable(RAYS);
     else camera.layers.disable(RAYS);
     shadows.resize(level.shadow);
     live.samples = level.samples;
+    people.target = level.people;
     scale = 1;
     fresh = true;
     resize();
@@ -231,7 +272,8 @@ async function start(): Promise<void> {
   applyLevel();
   const crowd = (): void => {
     const cars = Math.min(MOST_CARS, (TRAFFIC[settings.traffic] ?? 58) + MORE_CARS * (progress.level - 1));
-    traffic.target = Math.round(cars * (jobs.run?.job.traffic ?? 1));
+    // The streets of a race are closed.
+    traffic.target = jobs.run?.job.kind === 'race' ? 0 : Math.round(cars * (jobs.run?.job.traffic ?? 1));
     document.body.classList.toggle('busy', !!jobs.run);
   };
   jobs.onTraffic = crowd;
@@ -252,6 +294,28 @@ async function start(): Promise<void> {
   traffic.update(0.016, time, car, facing.set(0, 0, 0), events, true);
   shadows.add(scene);
 
+  /** Moments to go back to: four for every second, the last twenty seconds. */
+  const past: { time: number; car: unknown; jobs: unknown }[] = [];
+  let noted = 0;
+  const BACK = 5;
+  const rewind = (): void => {
+    const fit = past.filter((h) => jobs.same(h.jobs));
+    const to = fit.findLast((h) => h.time <= time - BACK) ?? fit[0];
+    if (!to || time - to.time < 1) {
+      hud.toast('Nothing to go back to yet');
+      return;
+    }
+    car.load(to.car);
+    jobs.load(to.jobs);
+    past.length = past.indexOf(to) + 1;
+    traffic.clearNear(car.x, car.z, 16);
+    view.snap(car);
+    tyres.lift();
+    post.cut = fresh = true;
+    sound.play('count');
+    hud.toast(`${String(Math.round(time - to.time))} seconds back`, 1.2);
+  };
+
   /** What the lamps of the vehicle show. A lorry flashes while it backs up or stands at work, and everything that can flash does so in the garage. */
   let still = 0;
   /** The siren lamps flash without the siren. */
@@ -261,17 +325,17 @@ async function start(): Promise<void> {
     const { siren } = fleet.vehicle;
     const flash = show || (siren ? traffic.siren || lights : car.gear < 0 || still > 1.5);
     const now = show ? performance.now() / 1000 : time;
-    const { uSiren, uSirenTurn, uSirenA, uSirenB, uNight } = shared;
+    const { uSiren, uSirenTurn, uSirenA, uSirenB, uLamps } = shared;
     uSiren.value.w = 0;
     if (siren && flash) {
       const turn = beacon(now);
       const [up, ahead] = siren.at;
-      uSiren.value.set(car.x + Math.sin(car.yaw) * ahead, up, car.z + Math.cos(car.yaw) * ahead, 60 * uNight.value);
+      uSiren.value.set(car.x + Math.sin(car.yaw) * ahead, car.level + car.climb * ahead + up, car.z + Math.cos(car.yaw) * ahead, 60 * uLamps.value);
       uSirenTurn.value.set(Math.sin(car.yaw + turn), Math.cos(car.yaw + turn));
       uSirenA.value.set(siren.lamps[0]);
       uSirenB.value.set(siren.lamps[1]);
     }
-    return { night: uNight.value, indicator: Math.abs(bend) > 0.4 && car.speed < 14 ? Math.sign(bend) : 0, flash, time: now };
+    return { night: uLamps.value, indicator: Math.abs(bend) > 0.4 && car.speed < 14 ? Math.sign(bend) : 0, flash, time: now };
   };
   // --- Another vehicle.
   const { horn: hornPad, lights: lightsPad } = touchPads(input);
@@ -307,7 +371,7 @@ async function start(): Promise<void> {
   fleet.onSwap = () => {
     fit();
     // A longer one may not fit where the last one stood.
-    if (traffic.touches(car) || city.colliders.touches(outline(car, car.spec.shape))) recover();
+    if (traffic.touches(car) || city.colliders.touches(outline(car, car.spec.shape), car.level)) recover();
     fleet.ride.sync(car, signals());
     post.cut = fresh = true;
   };
@@ -315,7 +379,7 @@ async function start(): Promise<void> {
 
   menu.onChange = (s, what) => {
     if (what === 'paint' && fleet.ride instanceof PlayerCar) fleet.ride.setPaint(PAINTS[s.paint]!);
-    if (what === 'night') relight();
+    if (what === 'time' || what === 'weather') void sky.prepare(s.time, s.weather).then((still) => still && relight());
     if (what === 'traffic') crowd();
     if (what === 'quality') applyLevel();
   };
@@ -377,6 +441,8 @@ async function start(): Promise<void> {
       const names = { chase: 'Chase camera', far: 'Far camera', bonnet: 'Front camera', cockpit: 'Cockpit camera' };
       hud.toast(names[view.next()]);
       post.cut = fresh = true;
+    } else if (a === 'rewind') {
+      if (begun) rewind();
     } else if (a === 'reset') {
       if (!jobs.held) recover();
     } else if (a === 'again') {
@@ -391,17 +457,27 @@ async function start(): Promise<void> {
       // With the siren on, this switches off both.
       emergency(!(lights || traffic.siren), false);
       hud.toast(lights ? 'Lights on' : 'Lights off');
-    } else if (a === 'night') menu.set('night', !settings.night);
+    } else if (a === 'night') menu.set('time', settings.time === 'day' ? 'evening' : settings.time === 'evening' ? 'night' : 'day');
     else if (a === 'mute') {
       sound.setMuted(!sound.muted);
       hud.toast(sound.muted ? 'Sound off' : 'Sound on');
     }
+  };
+  /** Out of the water and back from the end of the world. */
+  const rescue = (): void => {
+    const end = EDGE - 60;
+    const { base, road } = city.outer.footing(car.x, car.z, car.level + 0.5);
+    const wet = !road && base < WATER - 0.35;
+    if (!wet && Math.abs(car.x) < end && Math.abs(car.z) < end) return;
+    recover();
+    hud.toast(wet ? 'Out of the water and back on the road' : 'The road ends here', 3);
   };
   const walls = (): void => {
     const { shape } = car.spec;
     for (let pass = 0; pass < 2; pass++) {
       const me = outline(car, shape);
       for (const c of city.colliders.near(car.x, car.z, shape.long + 1.1)) {
+        if (!meets(c, car.level)) continue;
         const h = c.kind === 'poly' ? overlap(me, c.points) : overlapPost(me, c.x, c.z, c.r);
         if (!h) continue;
         car.x += h.nx * h.depth;
@@ -463,12 +539,25 @@ async function start(): Promise<void> {
         input.update(dt, car.speed);
         car.update(dt, jobs.held ? { throttle: 0, brake: 0, steer: input.controls.steer, handbrake: true } : input.controls);
         walls();
-        tyres.update(dt, car);
+        city.props.step(dt, car, camera.position, () => {
+          sound.crash(2.2 + car.speed * 0.05);
+          view.bump(1.1);
+          jobs.smash();
+        });
+        rescue();
+        tyres.update(dt, car, shared.uWet.value);
+        tyres.trail(dt, traffic.positions(), car, shared.uWet.value);
         still = car.speed < 0.3 ? still + dt : 0;
       }
       camera.getWorldDirection(facing);
       traffic.update(dt, time, car, facing, events);
+      if (figures) people.update(dt, car, facing);
       if (begun) jobs.update(dt, time);
+      if (begun && time - noted >= 0.25) {
+        noted = time;
+        past.push({ time, car: car.save(), jobs: jobs.save() });
+        if (past.length > 80) past.shift();
+      }
       fleet.ride.sync(car, signals());
       if (view.view === 'cockpit' && fleet.ride instanceof PlayerCar) fleet.ride.dashboard.update(car);
       sound.update(car, { horn: input.horn && !fleet.vehicle.siren, siren: traffic.siren, inside: view.view === 'cockpit' });
@@ -483,17 +572,22 @@ async function start(): Promise<void> {
       fleet.ride.sync(car, signals(true));
     }
     (beacons.material as THREE.ShaderMaterial).uniforms['uOn']!.value = time % 1.6 < 0.9 ? 1 : 0;
-    shared.uHeadDir.value.set(Math.sin(car.yaw), 0, Math.cos(car.yaw));
+    shared.uHeadDir.value.set(Math.sin(car.yaw), car.climb, Math.cos(car.yaw)).normalize();
     const { shape } = car.spec;
     const taller = fleet.vehicle.height - 1.2;
-    shared.uHeadPos.value.set(car.x, 0.66 + taller * 0.15, car.z).addScaledVector(shared.uHeadDir.value, shape.long + shape.mid - 0.22);
+    shared.uHeadPos.value.set(car.x, car.level + 0.66 + taller * 0.15, car.z).addScaledVector(shared.uHeadDir.value, shape.long + shape.mid - 0.22);
     shared.uEye.value.copy(camera.position);
+    showPeople();
     city.street.update(time, camera.position.x, camera.position.z);
+    shadows.level = car.level;
+    bake.follow(car.x, car.z);
+    if (city.grass.group.visible) city.grass.update(camera.position.x, camera.position.z);
     shadows.update(camera, fresh);
-    live.update(middle.set(car.x, 0.95 + taller * 0.4 + car.heave, car.z), [fleet.ride.root, tyres.group], level.pace, fresh);
+    live.update(middle.set(car.x, 0.95 + taller * 0.4 + car.heave, car.z), [fleet.ride.root, tyres.group, rain], level.pace, fresh);
     fresh = false;
     // While everything stands still behind the menu, the vehicle is not blurred by its last movement.
     const { now, before } = fleet.ride;
+    post.rush = begun && !menu.open && (view.view === 'chase' || view.view === 'far') ? clamp((car.speed - 22) / 40, 0, 1) : 0;
     post.render(scene, camera, dt, { now, before: paused ? now : before });
   };
 
@@ -540,7 +634,21 @@ async function start(): Promise<void> {
   menu.ready();
   document.body.classList.add('ready');
   requestAnimationFrame(frame);
-  if (import.meta.env.DEV) Object.assign(window, { sim: { THREE, renderer, scene, camera, sky, shadows, bake, shared, city, fleet, car, traffic, view, input, post, play, tick, menu, place, relight, live, settings, jobs, progress, garage } });
+  void (async () => {
+    await loadLate();
+    const f = await Figures.load(Math.max(...Object.values(LEVELS).map((l) => l.people)));
+    const shades = new THREE.Scene();
+    for (const m of f.group.children as THREE.InstancedMesh[]) shades.add(new THREE.InstancedMesh(m.geometry, (m.material as THREE.Material).userData['shadow'] as THREE.Material, 1));
+    for (const [target, what, from] of [[post.scene, f.group, camera], [shadows.target, shades, shadows.cameras[0]!]] as const) {
+      renderer.setRenderTarget(target);
+      await renderer.compileAsync(what, from, scene);
+    }
+    scene.add(f.group);
+    shadows.add(f.group);
+    people.update(0, car, facing, true);
+    figures = f;
+  })().catch((e: unknown) => console.error('no people', e));
+  if (import.meta.env.DEV) Object.assign(window, { sim: { THREE, renderer, scene, camera, sky, shadows, bake, shared, city, fleet, car, traffic, view, input, post, play, tick, menu, place, relight, live, settings, jobs, progress, garage, people } });
 }
 
 /** Blinking red lamps on the tallest roofs. */
@@ -549,7 +657,7 @@ function buildBeacons(city: City): THREE.Points {
   const m = plain(
     'beacons',
     'void main(){ vec4 p = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * p; gl_PointSize = clamp(1400.0 / -p.z, 2.0, 9.0); }',
-    'uniform float uNight, uOn; void main(){ float d = length(gl_PointCoord - 0.5) * 2.0; gl_FragColor = vec4(vec3(14.0, 0.7, 0.4) * uOn, smoothstep(1.0, 0.2, d) * uNight); }',
+    'uniform float uLamps, uOn; void main(){ float d = length(gl_PointCoord - 0.5) * 2.0; gl_FragColor = vec4(vec3(14.0, 0.7, 0.4) * uOn, smoothstep(1.0, 0.2, d) * uLamps); }',
     { ...OVERLAY, uniforms: { uOn: { value: 1 } } },
   );
   const p = new THREE.Points(g, m);
@@ -580,7 +688,7 @@ function touchPads(input: Input): { horn: HTMLElement; lights: HTMLElement } {
   pad(right, 'brake', 'Brake', '▼');
   pad(right, 'gas', 'Accelerate', '▲');
   const top = el('div', 'top');
-  const tap = (action: 'pause' | 'camera' | 'lights', label: string, text: string): HTMLElement => {
+  const tap = (action: 'pause' | 'camera' | 'lights' | 'rewind', label: string, text: string): HTMLElement => {
     const b = el('button', 'small', text);
     b.setAttribute('aria-label', label);
     b.addEventListener('click', () => input.onAction(action));
@@ -589,6 +697,7 @@ function touchPads(input: Input): { horn: HTMLElement; lights: HTMLElement } {
   };
   tap('pause', 'Pause', 'II');
   tap('camera', 'Change camera', 'View');
+  tap('rewind', 'Go five seconds back', 'Back');
   const horn = pad(top, 'horn', 'Horn or siren', 'Horn', 'small');
   horn.addEventListener('pointerdown', () => input.onAction('horn'));
   const lights = tap('lights', 'Siren lights', 'Lights');

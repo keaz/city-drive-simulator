@@ -4,6 +4,7 @@ import { GLASS, lit, solid, withRays } from '../core/lit.ts';
 import { Rng } from '../core/rng.ts';
 import type { ColliderMap } from './colliders.ts';
 import { FacadeBuilder, facadeMaterial, WALL, type FacadeStyle } from './facade.ts';
+import type { Surfaces } from './surfaces.ts';
 import { GeoBuilder, inset, rectOutline, type P2 } from './geometry.ts';
 import { CORNER, KERB_H, type Block, type CityLayout, type Rect } from './layout.ts';
 import { STUB, type Photo } from './roads.ts';
@@ -101,15 +102,17 @@ export async function buildBuildings(
   c: CityLayout,
   wall: Photo,
   rooms: THREE.Texture,
+  photos: Surfaces,
   colliders: ColliderMap,
   plan: Plan,
   pause: () => Promise<void>,
+  open: ReadonlySet<string> = new Set(),
 ): Promise<CityBuildings> {
   const group = new THREE.Group();
   const beacons: THREE.Vector3[] = [];
   const shops: ShopSpot[] = [];
-  const mFacade = facadeMaterial(wall, rooms);
-  const mFarFacade = facadeMaterial(wall, rooms);
+  const mFacade = facadeMaterial(wall, rooms, photos);
+  const mFarFacade = facadeMaterial(wall, rooms, photos);
   const mShop = shopMaterials(wall, rooms);
   const mPlain = solid(0xffffff, 0.88, 0, { vertexColors: true, grit: 0.45 });
   const mMetal = solid(0xffffff, 0.42, 0.55, { vertexColors: true });
@@ -157,34 +160,21 @@ export async function buildBuildings(
     if (++n % 4 === 0) await pause();
   }
 
-  // A building closes the view at the end of every road, and more towers stand in the haze.
+  // A building closes the view at the end of every road that does not lead out of the centre.
   const o = fresh();
-  const rng = new Rng(99);
   const end = STUB + CORNER + 16;
-  const edge: Site = { colliders: null, beacons, plan, walk: () => true };
+  const edge: Site = { colliders, beacons, plan, walk: () => true };
   for (const r of c.xRoads)
-    for (const [z, d] of [[c.bounds.z0, -1], [c.bounds.z1, 1]] as const)
-      building({ x0: r.pos - 17, x1: r.pos + 17, z0: z + d * end - 12, z1: z + d * end + 12 }, rng.int(8, 20), 'offices', rng, o, edge);
+    for (const [z, d] of [[c.bounds.z0, -1], [c.bounds.z1, 1]] as const) {
+      const shape = new Rng(r.index * 7 + d + 300);
+      if (!open.has(`z,${String(r.index)},${d > 0 ? '1' : '0'}`)) building({ x0: r.pos - 17, x1: r.pos + 17, z0: z + d * end - 12, z1: z + d * end + 12 }, shape.int(8, 20), 'offices', shape, o, edge);
+    }
   for (const r of c.zRoads)
-    for (const [x, d] of [[c.bounds.x0, -1], [c.bounds.x1, 1]] as const)
-      building({ x0: x + d * end - 12, x1: x + d * end + 12, z0: r.pos - 17, z1: r.pos + 17 }, rng.int(8, 20), 'offices', rng, o, edge);
+    for (const [x, d] of [[c.bounds.x0, -1], [c.bounds.x1, 1]] as const) {
+      const shape = new Rng(r.index * 7 + d + 400);
+      if (!open.has(`x,${String(r.index)},${d > 0 ? '1' : '0'}`)) building({ x0: x + d * end - 12, x1: x + d * end + 12, z0: r.pos - 17, z1: r.pos + 17 }, shape.int(8, 20), 'offices', shape, o, edge);
+    }
   flush(o);
-  const far = fresh();
-  for (let i = 0; i < 230; i++) {
-    const a = rng.range(0, Math.PI * 2);
-    const R = rng.range(680, 1500);
-    const w = rng.range(12, 26);
-    const x = Math.cos(a) * R;
-    const z = Math.sin(a) * R;
-    if (Math.max(Math.abs(x), Math.abs(z)) < 640) continue;
-    const tall = Math.pow(rng.next(), 2.4) * (1.2 - R / 1900);
-    const s = rng.pick(tall > 0.25 ? TOWER : [...OFFICE, ...HOMES])(rng);
-    const p = rectOutline(x - w, z - w, x + w, z + w);
-    const top = far.facade.walls(p, 0, rng.int(6, 14) + Math.floor(tall * 48), s, rng.range(0, 50));
-    far.plain.color = [0.3, 0.3, 0.3];
-    far.plain.cap(p, top);
-  }
-  flush(far, false);
   return { group, beacons, shops };
 }
 

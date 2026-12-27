@@ -53,17 +53,19 @@ export function scatter(
 
 /** Shows only what is within its reach. */
 export class Reach {
-  private readonly list: THREE.InstancedMesh[] = [];
+  private readonly list: { mesh: THREE.Mesh; x: number; z: number; r: number }[] = [];
 
   constructor(root: THREE.Object3D) {
+    this.add(root);
+  }
+  add(root: THREE.Object3D): void {
     root.traverse((o) => {
-      if (o instanceof THREE.InstancedMesh && o.userData['reach']) this.list.push(o);
+      if (!(o instanceof THREE.Mesh) || !o.userData['reach']) return;
+      const { center, radius } = (o instanceof THREE.InstancedMesh ? o : (o.geometry as THREE.BufferGeometry)).boundingSphere!;
+      this.list.push({ mesh: o, x: center.x, z: center.z, r: radius + (o.userData['reach'] as number) });
     });
   }
   update(x: number, z: number): void {
-    for (const m of this.list) {
-      const { center, radius } = m.boundingSphere!;
-      m.visible = Math.hypot(center.x - x, center.z - z) < radius + (m.userData['reach'] as number);
-    }
+    for (const m of this.list) m.mesh.visible = (m.x - x) ** 2 + (m.z - z) ** 2 < m.r * m.r;
   }
 }

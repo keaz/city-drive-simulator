@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { groundUniforms, LAND, LAND_PHOTOS, type GroundPhotos } from './ground.ts';
+import { PHOTOS, type Surfaces } from './surfaces.ts';
 import type { Plan } from '../core/bake.ts';
 import { lit, solid } from '../core/lit.ts';
 import type { ColliderMap } from './colliders.ts';
@@ -11,15 +13,28 @@ export interface Photo {
   n: THREE.Texture;
 }
 export interface GroundTextures {
+  /** Photos of open ground, in layers. */
+  land: GroundPhotos;
   asphalt: Photo;
   paving: Photo;
   grass: Photo;
+  photos: Surfaces;
 }
 
 /** How far roads run on beyond the last junction, up to the barriers. */
 export const STUB = 70;
 
-export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: ColliderMap, plan: Plan): THREE.Group {
+/** Materials of everything on the ground, for the centre and for what lies outside it. */
+export interface GroundMaterials {
+  road: THREE.Material;
+  paving: THREE.Material;
+  kerb: THREE.Material;
+  grass: THREE.Material;
+}
+export const groundMaterials = (t: GroundTextures): GroundMaterials => ({ road: roadMaterial(t), paving: pavingMaterial(t), kerb: kerbMaterial(), grass: grassMaterial(t) });
+
+/** `open`: streets that go on outside, as "axis,index,end". */
+export function buildRoads(c: CityLayout, mat: GroundMaterials, colliders: ColliderMap, plan: Plan, open: ReadonlySet<string>): THREE.Group {
   const group = new THREE.Group();
   const g = new GeoBuilder();
   // aRoad: metres left of the middle, metres along the piece, its length, and its kind. At a junction:
@@ -45,8 +60,8 @@ export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: Collid
     });
     const a = cross[0] as Road;
     const b = cross[cross.length - 1] as Road;
-    piece(a.pos - a.half - CORNER - STUB, a.pos - a.half - CORNER, kind + 4);
-    piece(b.pos + b.half + CORNER, b.pos + b.half + CORNER + STUB, kind + 4);
+    if (!open.has(`${r.axis},${String(r.index)},0`)) piece(a.pos - a.half - CORNER - STUB, a.pos - a.half - CORNER, kind + 4);
+    if (!open.has(`${r.axis},${String(r.index)},1`)) piece(b.pos + b.half + CORNER, b.pos + b.half + CORNER + STUB, kind + 4);
   };
   for (const r of c.xRoads) run(r, c.zRoads);
   for (const r of c.zRoads) run(r, c.xRoads);
@@ -56,7 +71,7 @@ export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: Collid
       const hz = b.half + CORNER;
       patch(a.pos - hx, b.pos - hz, a.pos + hx, b.pos + hz, (x, z) => [x - a.pos, z - b.pos, hx, 2 + hz / 1000]);
     }
-  group.add(new THREE.Mesh(g.build(), roadMaterial(tex)));
+  group.add(new THREE.Mesh(g.build(), mat.road));
 
   // --- Pavements: a slab per block with a stone kerb, and planted islands along the avenues.
   const walk = new GeoBuilder();
@@ -139,39 +154,45 @@ export function buildRoads(c: CityLayout, tex: GroundTextures, colliders: Collid
     colliders.add({ kind: 'poly', points: rectOutline(x - hw, z - hd, x + hw, z + hd) });
   };
   for (const r of c.xRoads)
-    for (const z of [c.bounds.z0 - CORNER - 14, c.bounds.z1 + CORNER + 14]) block(r.pos, z, 'x', r.half);
+    for (const [z, end] of [[c.bounds.z0 - CORNER - 14, 0], [c.bounds.z1 + CORNER + 14, 1]] as const) if (!open.has(`z,${String(r.index)},${String(end)}`)) block(r.pos, z, 'x', r.half);
   for (const r of c.zRoads)
-    for (const x of [c.bounds.x0 - CORNER - 14, c.bounds.x1 + CORNER + 14]) block(x, r.pos, 'z', r.half);
+    for (const [x, end] of [[c.bounds.x0 - CORNER - 14, 0], [c.bounds.x1 + CORNER + 14, 1]] as const) if (!open.has(`x,${String(r.index)},${String(end)}`)) block(x, r.pos, 'z', r.half);
 
   const add = (b: GeoBuilder, m: THREE.Material, cast = false): void => {
     const mesh = new THREE.Mesh(b.build(), m);
     mesh.castShadow = cast;
     group.add(mesh);
   };
-  add(walk, pavingMaterial(tex));
-  add(
-    kerb,
-    lit({
-      key: 'kerb',
-      vertexColors: true,
-      rough: 0.85,
-      surface: /* glsl */ `
-      float seam = min(abs(fract(vWPos.x) - 0.5), abs(fract(vWPos.z) - 0.5)), low = smoothstep(0.1, 0.0, vWPos.y);
-      vec2 stone = floor(vWPos.xz + 0.5);
-      color *= (0.6 + 0.45 * fbm(vWPos.xz * 1.9 + vWPos.y * 3.0)) * (0.84 + 0.32 * hash21(stone)) * (0.86 + 0.28 * vnoise((vWPos.xz + vWPos.y) * 120.0)) * (1.0 - 0.5 * smoothstep(0.012, 0.004, seam)) * (1.0 - 0.35 * low);
-      occ = 1.0 - 0.4 * low;`,
-    }),
-    true,
-  );
-  add(green, grassMaterial(tex));
+  add(walk, mat.paving);
+  add(kerb, mat.kerb, true);
+  add(green, mat.grass);
 
   // Dark ground under everything, so no gap ever shows the sky.
-  const base = new THREE.Mesh(new THREE.PlaneGeometry(6000, 6000).rotateX(-Math.PI / 2), solid(0x4c4e50, 0.95));
-  base.position.y = -0.06;
+  const { x0, x1, z0, z1 } = c.bounds;
+  const base = new THREE.Mesh(new THREE.PlaneGeometry(x1 - x0 + 180, z1 - z0 + 180).rotateX(-Math.PI / 2), solid(0x4c4e50, 0.95));
+  base.position.set((x0 + x1) / 2, -0.06, (z0 + z1) / 2);
   group.add(base);
   return group;
 }
-const LAWN = [0.07, 0.11, 0.035] as const;
+export const LAWN = [0.07, 0.11, 0.035] as const;
+
+function kerbMaterial(): THREE.ShaderMaterial {
+  return lit({
+      key: 'kerb',
+      wet: true,
+      vertexColors: true,
+      rough: 0.85,
+      // Upright faces have their height over the road in their second texture coordinate.
+      vertexPars: 'varying float vUp;',
+      vertexMain: 'vUp = normal.y > 0.5 ? 1.0 : uv.y;',
+      fragmentPars: 'varying float vUp;',
+      surface: /* glsl */ `
+      float seam = min(abs(fract(vWPos.x) - 0.5), abs(fract(vWPos.z) - 0.5)), low = smoothstep(0.1, 0.0, vUp);
+      vec2 stone = floor(vWPos.xz + 0.5);
+      color *= (0.6 + 0.45 * fbm(vWPos.xz * 1.9 + vWPos.y * 3.0)) * (0.84 + 0.32 * hash21(stone)) * (0.86 + 0.28 * vnoise((vWPos.xz + vWPos.y) * 120.0)) * (1.0 - 0.5 * smoothstep(0.012, 0.004, seam)) * (1.0 - 0.35 * low);
+      occ = 1.0 - 0.4 * low;`,
+  });
+}
 
 const n = (v: number): string => v.toFixed(3);
 const BAND = /* glsl */ `
@@ -182,14 +203,15 @@ vec2 slopeOf(vec3 t){ return (t.xy * 2.0 - 1.0) * vec2(1.0, -1.0); }`;
 function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
   return lit({
     key: 'road',
+    wet: true,
     rough: 0.9,
-    uniforms: { uA: { value: t.asphalt.c }, uAN: { value: t.asphalt.n } },
+    uniforms: { uA: { value: t.asphalt.c }, uAN: { value: t.asphalt.n }, uLayers: { value: t.photos.c }, uLayersN: { value: t.photos.n }, ...groundUniforms(t.land) },
     vertexPars: 'attribute vec4 aRoad; varying vec3 vRoad; flat varying float vKind;',
     vertexMain: 'vRoad = aRoad.xyz; vKind = aRoad.w;',
     fragmentPars: /* glsl */ `
       varying vec3 vRoad; flat varying float vKind;
       uniform sampler2D uA, uAN;
-      ${BAND}
+      ${BAND} ${PHOTOS} ${LAND_PHOTOS}
       float boxed(vec2 p, vec2 c, vec2 h){ vec2 d = abs(p - c) - h; return max(d.x, d.y); }
       // Distance to a crack that wanders across the road (along q.x), one in every cell of q.y; z of the hash decides how many there are.
       float crack(vec2 q, float cell, float seed, float keep){
@@ -220,20 +242,28 @@ function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
       float rg = mix(na.z, nb.z, k), lum = dot(a, vec3(0.333));
       float lat = vRoad.x, lon = vRoad.y, len = vRoad.z, al = abs(lat);
       float fa = fwidth(lat), fo = fwidth(lon), px = max(fwidth(w.x), fwidth(w.y));
-      bool stub = vKind > 3.5; float kind = floor(stub ? vKind - 4.0 : vKind);
-      bool cross_ = kind > 1.5;
-      float half_ = kind < 0.5 ? ${n(MEDIAN_HALF + 2 * LANE_W + 0.5)} : 6.0;
+      // A quarter more: cobbles of the old town.
+      bool cobbled = abs(fract(vKind) - 0.25) < 0.01 && (vKind < 2.0 || vKind > 11.0);
+      // Outside the centre: 8 road, 9 motorway, 10 slip road, 11 junction with the distance to its kerb in vRoad.x.
+      bool stub = vKind > 3.5 && vKind < 7.0; float kind = floor(stub ? vKind - 4.0 : vKind);
+      bool cross_ = (kind > 1.5 && kind < 7.0) || kind > 10.5, fast = kind > 8.5 && kind < 10.5;
+      float half_ = kind < 0.5 ? ${n(MEDIAN_HALF + 2 * LANE_W + 0.5)} : kind < 7.0 ? 6.0 : kind < 8.5 ? 4.0 : kind < 9.5 ? 5.35 : 2.9;
       // How far it is to the kerb.
-      float edge = cross_ ? length(vec2(len, fract(vKind) * 1000.0) - abs(vRoad.xy)) - ${n(CORNER)} : half_ - al;
+      float edge = kind > 10.5 ? vRoad.x : cross_ ? length(vec2(len, fract(vKind) * 1000.0) - abs(vRoad.xy)) - ${n(CORNER)} : half_ - al;
 
+      // Outside the centre the asphalt is older and paler.
+      if (kind > 7.5) {
+        vec3 ps, old = landMix(w, dFdx(w), dFdy(w), ${LAND.asphalt}, 3.3, k, ps) * vec3(0.128, 0.126, 0.114);
+        a = mix(a, old, 0.6); sl = mix(sl, ps.xy, 0.6); rg = mix(rg, ps.z, 0.6); lum = dot(a, vec3(0.333));
+      }
       // Weathered asphalt: stones show pale, the binder between them dark.
       vec3 col = mix(vec3(lum), a, 0.6) * mix(0.5, 0.8, big + 0.3 * mid) * mix(0.92, 1.06, fine);
       float along = 0.0, oil = 0.0;
       if (!cross_) {
         // Tyres polish two strips in every lane; oil darkens the middle, most of all before the lights.
-        float lc = kind < 0.5 ? mod(al - ${n(MEDIAN_HALF)}, ${n(LANE_W)}) - ${n(LANE_W / 2)} : al - 1.75;
+        float lc = kind < 0.5 ? mod(al - ${n(MEDIAN_HALF)}, ${n(LANE_W)}) - ${n(LANE_W / 2)} : kind < 7.0 ? al - 1.75 : kind < 8.5 ? al - 1.95 : kind < 9.5 ? (lat > -0.75 ? lat - 1.05 : lat + 2.55) : lat;
         along = exp(-pow((abs(lc) - 0.8) / 0.33, 2.0)) * (0.7 + 0.5 * vnoise(vec2(lat * 1.7, lon * 0.06)));
-        float wait_ = stub ? 0.0 : smoothstep(34.0, 6.0, lat > 0.0 ? len - lon : lon);
+        float wait_ = stub || fast ? 0.0 : smoothstep(34.0, 6.0, lat > 0.0 ? len - lon : lon);
         oil = exp(-pow(lc / 0.42, 2.0)) * (0.25 + 0.75 * wait_) * smoothstep(0.25, 0.7, vnoise(vec2(lat * 2.0, lon * 0.35)) * 0.6 + mid * 0.7);
         // Seams where the machine laid one strip beside the next.
         float seam = kind < 0.5 ? band(al, ${n(MEDIAN_HALF + LANE_W + 0.16)}, 0.008, fa) : band(lat, 0.17, 0.008, fa);
@@ -248,7 +278,7 @@ function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
       // Repairs: patches of newer, darker asphalt with a sealed edge.
       vec2 pc = floor(w / 13.0), pf = fract(w / 13.0) * 13.0;
       vec3 ph = hash23(pc);
-      if (ph.x > 0.6) {
+      if (ph.x > 0.45) {
         bool trench = ph.x > 0.86;
         vec2 hs = trench ? (ph.y > 0.5 ? vec2(0.45, 5.4) : vec2(5.4, 0.45)) : vec2(0.7 + 1.5 * ph.y, 0.6 + 1.9 * ph.z);
         vec2 dd = hs - abs(pf - (trench ? vec2(6.5) : 3.4 + 6.0 * ph.yz)) + 0.02 * (vnoise(w * 6.0) - 0.5);
@@ -258,7 +288,7 @@ function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
         col = mix(col, vec3(0.012), tar * 0.85); rg = mix(rg, 0.42, tar); sl *= 1.0 - 0.8 * tar;
       }
       // Cracks run roughly along or across the road. Old ones are filled with tar.
-      vec2 rq = cross_ ? w : vec2(lat, lon); float ps = cross_ ? 5.0 : floor(len * 3.0 + 0.5) + step(0.5, kind) * 40.0, part = floor(lon / 31.0) * 7.0;
+      vec2 rq = cross_ ? w : vec2(lat, lon); float ps = cross_ ? 5.0 : fast ? 77.0 : floor(len * 3.0 + 0.5) + step(0.5, kind) * 40.0, part = floor(lon / 31.0) * 7.0;
       vec2 rl = vec2(rq.y - (floor(rq.y / 31.0) + 0.5) * 31.0, rq.x); rl.x *= 0.42;
       float cw = max(px * 0.45, 1e-4), age = smoothstep(0.3, 0.62, fbm(w * 0.045 + 40.0));
       float cd = min(crack(rq, 9.7, ps, 0.5), crack(rl, 3.3, ps + part + 3.0, 0.34)), hw = 0.011 + 0.012 * fine;
@@ -267,9 +297,26 @@ function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
       float td = min(crack(rq, 4.3, ps + 11.0, 0.42), crack(rl, 1.9, ps + part + 17.0, 0.4));
       col *= 1.0 - 0.62 * clamp((0.0032 - td) / cw + 0.5, 0.0, 1.0) * min(1.0, 0.0064 / cw) * age;
 
+      if (cobbled) {
+        vec3 st, k = photoOf(w, 7.0, 0.55, st);
+        col = vec3(0.2, 0.19, 0.175) * k * mix(0.62, 1.05, big + 0.4 * mid) * (1.0 - 0.16 * along) * (1.0 - 0.25 * oil);
+        sl = st.xy * vec2(1.0, -1.0) * 0.9; rg = clamp(st.z - 0.12 * along, 0.35, 1.0);
+      }
+
       // --- paint
       float paint = 0.0, yellow = 0.0;
-      if (!cross_) {
+      if (fast) {
+        if (kind < 9.5) {
+          // Lines between the lanes and at both edges; the left one is broken where slip roads join.
+          float cut = clamp((1.0 - abs(mod(lon, 4.0) - 2.0)) / max(fo, 1e-3) + 0.5, 0.0, 1.0);
+          paint = band(lat, -0.75, 0.075, fa) * clamp((1.5 - abs(mod(lon, 9.0) - 4.5)) / max(fo, 1e-3) + 0.5, 0.0, 1.0);
+          paint = max(paint, max(band(lat, 2.95, 0.1, fa) * mix(1.0, cut, step(0.5, len)), band(lat, -4.45, 0.1, fa)));
+        } else {
+          paint = band(al, 2.25, 0.08, fa);
+          paint = max(paint, band(len - lon, ${n(STOP_LINE - 0.2)}, 0.2, fo) * step(al, 2.25));
+        }
+        col *= 0.88;
+      } else if (!cross_) {
         float a0 = stub ? 1e3 : lon, a1 = stub ? 1e3 : len - lon, ends = min(a0, a1);
         float toEnd = lat > 0.0 ? a1 : a0, body = smoothstep(${n(STOP_LINE)} - 0.05, ${n(STOP_LINE)} + 0.05, ends);
         if (kind < 0.5) {
@@ -283,12 +330,12 @@ function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
           if (ap.y > -0.2 && ap.y < 4.6) paint = max(paint, clamp(-arrow(ap, outer ? 1.0 : -1.0) / max(max(fa, fo), 1e-3) + 0.5, 0.0, 1.0));
         } else {
           float dash = clamp((1.5 - abs(mod(lon, 6.0) - 3.0)) / max(fo, 1e-3) + 0.5, 0.0, 1.0);
-          paint = band(al, 0.0, 0.06, fa) * mix(dash, 1.0, smoothstep(20.0, 19.9, ends)) * body;
+          paint = (cobbled ? 0.0 : 1.0) * band(al, 0.0, 0.06, fa) * mix(dash, 1.0, smoothstep(20.0, 19.9, ends)) * body;
           // Parking bays.
-          float inBay = step(${n(BAYS.from)}, ends), bl = mod(ends - ${n(BAYS.from)}, ${n(BAYS.len)});
+          float inBay = step(${n(BAYS.from)}, ends) * step(kind, 7.0), bl = mod(ends - ${n(BAYS.from)}, ${n(BAYS.len)});
           paint = max(paint, band(al, 3.55, 0.05, fa) * inBay * step(abs(bl - ${n(BAYS.len / 2)}), 2.9));
           paint = max(paint, band(min(bl, ${n(BAYS.len)} - bl), 0.0, 0.05, fo) * inBay * step(3.5, al) * step(0.36, edge));
-          yellow = band(edge, 0.52, 0.045, fa) * step(1.0, ends) * (1.0 - inBay);
+          yellow = band(edge, 0.52, 0.045, fa) * step(1.0, ends) * (1.0 - inBay) * step(kind, 7.0);
         }
         // Stop lines, only on the side that drives towards the junction (left-hand traffic).
         float lane = step(kind < 0.5 ? ${n(MEDIAN_HALF + 0.2)} : 0.12, al) * step(0.5, edge);
@@ -306,8 +353,8 @@ function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
       rg = mix(rg, 0.58, pk); sl *= 1.0 - 0.45 * pk;
 
       // Concrete gutter with drains; dirt gathers along the kerb.
-      float gut = clamp((0.3 - edge) / max(px, 1e-4) + 0.5, 0.0, 1.0);
-      float dirt = exp(-max(edge, 0.0) * 1.9) * (0.35 + 0.9 * fbm(w * 0.8));
+      float gut = fast ? 0.0 : clamp((0.3 - edge) / max(px, 1e-4) + 0.5, 0.0, 1.0);
+      float dirt = (fast ? 0.3 : 1.0) * exp(-max(edge, 0.0) * 1.9) * (0.35 + 0.9 * fbm(w * 0.8));
       if (gut > 0.0) {
         float run = cross_ ? w.x + w.y : lon;
         vec3 gc = vec3(0.3, 0.295, 0.28) * (0.62 + 0.55 * fbm(w * 1.9)) * (1.0 - 0.5 * band(mod(run, 3.0), 1.5, 0.007, fo));
@@ -339,8 +386,8 @@ function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
       // Asphalt is never quite level, so its dull shine is uneven.
       sl = sl * nk + (vec2(vnoise(w * 0.7), vnoise(w * 0.7 + 31.0)) - 0.5) * 0.02;
       rough = clamp(rg + 0.06 * (1.0 - nk), 0.3, 1.0);
-      N = normalize(vec3(sl.x, 1.0, sl.y));
-      occ = 1.0 - 0.45 * exp(-max(edge, 0.0) * 9.0);
+      N = normalize(G + vec3(sl.x, 0.0, sl.y));
+      occ = 1.0 - (fast ? 0.0 : 0.45) * exp(-max(edge, 0.0) * 9.0);
     }`,
   });
 }
@@ -348,6 +395,7 @@ function roadMaterial(t: GroundTextures): THREE.ShaderMaterial {
 function pavingMaterial(t: GroundTextures): THREE.ShaderMaterial {
   return lit({
     key: 'paving',
+    wet: true,
     vertexColors: true,
     uniforms: { uA: { value: t.paving.c }, uAN: { value: t.paving.n } },
     fragmentPars: `uniform sampler2D uA, uAN; ${BAND}`,
@@ -374,7 +422,7 @@ function pavingMaterial(t: GroundTextures): THREE.ShaderMaterial {
         rough = 0.8;
       }
       float nk = smoothstep(0.05, 0.006, px);
-      N = normalize(vec3(sl.x * nk, 1.0, sl.y * nk));
+      N = normalize(G + vec3(sl.x * nk, 0.0, sl.y * nk));
     }`,
   });
 }
@@ -392,7 +440,7 @@ function grassMaterial(t: GroundTextures): THREE.ShaderMaterial {
       color = mix(vec3(dot(a, vec3(0.333))), a, 0.8) * mix(vec3(0.4, 0.62, 0.3), vec3(0.52, 0.6, 0.34), smoothstep(0.45, 0.7, big)) * (0.42 + 0.48 * big);
       float nk = smoothstep(0.06, 0.008, max(fwidth(w.x), fwidth(w.y)));
       vec2 sl = slopeOf(nm) * nk;
-      N = normalize(vec3(sl.x, 1.0, sl.y)); rough = 0.95; f0 = vec3(0.018);
+      N = normalize(G + vec3(sl.x, 0.0, sl.y)); rough = 0.95; f0 = vec3(0.018);
     }`,
   });
 }

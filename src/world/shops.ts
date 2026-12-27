@@ -76,11 +76,11 @@ export class ShopBuilder {
     const count = Math.max(1, Math.round(len / 9.6));
     const U = len / count;
     const at = (u: number, out: number): [number, number] => [a[0] + tx * u + nx * out, a[1] + tz * u + nz * out];
-    const along = Math.abs(tx) > 0.5;
+    const yaw = Math.atan2(nx, nz);
     /** Box against the wall: middle, height, size along the wall, and how far it sticks out. */
     const block = (g: GeoBuilder, u: number, y0: number, w: number, high: number, from: number, to: number, bottom = false): void => {
       const [x, z] = at(u, (from + to) / 2);
-      g.box(x, y0, z, along ? w : to - from, high, along ? to - from : w, 0, !bottom);
+      g.box(x, y0, z, w, high, to - from, yaw, !bottom);
     };
     const stone: RGB = [wall[0] * 0.96, wall[1] * 0.96, wall[2] * 0.96];
     for (let i = 0; i <= count; i++) {
@@ -145,7 +145,7 @@ export class ShopBuilder {
         const [ex, ez] = at(u, 0.13);
         const [fx, fz] = at(u, 0.62 + s);
         metal.bar(new THREE.Vector3(ex, yy + 0.32, ez), new THREE.Vector3(fx, yy + 0.32, fz), 0.016, 6);
-        metal.box(bx, yy - 0.27, bz, along ? 0.05 : s, 0.54, along ? s : 0.05, 0, false);
+        metal.box(bx, yy - 0.27, bz, 0.05, 0.54, s, yaw, false);
         for (const k of [-1, 1])
           this.board([bx + tx * 0.027 * k, bz + tz * 0.027 * k], [-nx * k, -nz * k], [tx * k, tz * k], yy, s, 0.54, 3.1, row, look.board, look.ink);
       }
@@ -253,10 +253,10 @@ const FRONT = /* glsl */ `
   vec3 room = vec3(U, 3.9, 7.0), ro = vec3(clamp(q.x, 0.02, U - 0.02), clamp(q.y, 0.02, 3.88), 0.0), hit = roomHit(ro, r * vec3(0.5, 1.0, 1.0), room);
   vec3 pic = roomPhoto(hit, room, vec2(mod(kind, 4.0) * 768.0, floor(kind * 0.25) * 480.0), vec2(768.0, 480.0), fract(seed * 3.7) > 0.5, fu);
   float shut = step(0.93, fract(seed * 5.3));
-  vec3 inside = pic * (mix(0.2, 0.85, uNight) * (1.0 - 0.85 * shut * uNight) * vec3(1.0, 0.95, 0.88) + (1.0 - uNight) * 0.13 * exp(-hit.z * 0.4));
+  vec3 inside = pic * (mix(0.2, 0.85, uLamps) * (1.0 - 0.85 * shut * uLamps) * vec3(1.0, 0.95, 0.88) + (1.0 - uNight) * 0.13 * exp(-hit.z * 0.4));
   if (s.z > 0.06 && uNight < 0.5) {
     vec2 o = hit.xy + s.xy / s.z * hit.z;
-    inside += pic * uSunCol * 0.17 * inBox(o.x, a0.x, a1.x, 0.05) * inBox(o.y, a0.y, a1.y, 0.05) * smoothstep(-1.5, 1.5, vWPos.y - sunHeight(vWPos.xz + G.xz * 1.6));
+    inside += pic * uSunCol * 0.17 * inBox(o.x, a0.x, a1.x, 0.05) * inBox(o.y, a0.y, a1.y, 0.05) * smoothstep(-1.5, 1.5, LOW.y - sunHeight(vWPos.xz + G.xz * 1.6));
   }
   // The name again in small white letters on the glass, and a sticker with the opening hours.
   float side = vShop.z < 1.5 ? 1.0 : -1.0;
@@ -322,7 +322,7 @@ export function shopMaterials(wall: Photo, rooms: THREE.Texture): { front: THREE
         float shade_ = smoothstep(0.3, 0.7, letters(vAt + sh)) * (1.0 - body_) * (1.0 - top);
         color = mix(mix(color, vInk.rgb * 0.4, body_), vInk.rgb, top);
         sunK = 1.0 - 0.75 * shade_;
-        glow = vInk.rgb * (top * (0.12 + 2.3 * uNight) + (1.0 - top) * (0.02 + 0.28 * uNight) * smoothstep(0.0, 0.5, letters(vAt + vec2(0.0, 0.02))));
+        glow = vInk.rgb * (top * (0.12 + 2.3 * uLamps) + (1.0 - top) * (0.02 + 0.28 * uLamps) * smoothstep(0.0, 0.5, letters(vAt + vec2(0.0, 0.02))));
         rough = mix(0.45, 0.3, top);
       }`,
     }),

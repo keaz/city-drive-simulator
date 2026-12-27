@@ -44,9 +44,9 @@ export class CarCamera {
   private lot = { x: 0, z: 0, yaw: 0 };
   private high = 0;
   /** Is this point inside a building? Used to keep the camera out of walls. */
-  blocked: (x: number, z: number) => boolean = () => false;
+  blocked: (x: number, z: number, y: number) => boolean = () => false;
   /** Is anything in the street too near to this point for the camera to be there? */
-  touches: (x: number, z: number) => boolean = () => false;
+  touches: (x: number, z: number, y: number) => boolean = () => false;
 
   constructor(camera: THREE.PerspectiveCamera, canvas: HTMLElement) {
     this.camera = camera;
@@ -110,7 +110,7 @@ export class CarCamera {
     const turned = angle - p.yaw;
     let free = 1 / Math.hypot(Math.cos(turned) / o.along, Math.sin(turned) / o.beside);
     for (let r = 3; r <= free + 0.6; r += 0.4)
-      if (this.blocked(x + sx * r, z + cz * r)) {
+      if (this.blocked(x + sx * r, z + cz * r, p.level)) {
         free = Math.max(o.near, r - 0.8);
         break;
       }
@@ -118,7 +118,7 @@ export class CarCamera {
   }
   private free(p: CarPhysics, angle: number): boolean {
     const { x, z, r } = this.spot(p, angle);
-    return !this.touches(x + Math.sin(angle) * r, z + Math.cos(angle) * r);
+    return !this.touches(x + Math.sin(angle) * r, z + Math.cos(angle) * r, p.level);
   }
   /** Starts near the present angle, on a part of the circle that is free for a good while. */
   private start(p: CarPhysics): void {
@@ -161,8 +161,8 @@ export class CarCamera {
     if (back || this.high < 0.002) return;
     const w = this.high * this.high * (3 - 2 * this.high);
     const beside = -4.2 + (left + 3) * 0.2;
-    this.camera.position.lerp(this.at.set(x + s * (along - 14) + c * beside, 8, z + c * (along - 14) - s * beside), w);
-    this.look.lerp(this.at.set(p.x - s * 4, 0.4, p.z - c * 4), w);
+    this.camera.position.lerp(this.at.set(x + s * (along - 14) + c * beside, 8 + p.level, z + c * (along - 14) - s * beside), w);
+    this.look.lerp(this.at.set(p.x - s * 4, 0.4 + p.level, p.z - c * 4), w);
   }
 
   bump(strength: number): void {
@@ -173,7 +173,7 @@ export class CarCamera {
     const cam = this.camera;
     const v = p.speed;
     this.shake *= Math.exp(-dt * 5);
-    const buzz = this.shake + Math.max(0, v - 38) * 0.0009;
+    const buzz = this.shake + Math.max(0, v - 30) * 0.0019;
     const wob = (k: number): number => Math.sin(time * 37.1 * k) * Math.sin(time * 23.3 * k + k) * buzz;
     let fov = 52;
 
@@ -182,10 +182,11 @@ export class CarCamera {
       this.circleOn(dt, p);
       const { x, z, r } = this.spot(p, this.angle);
       this.round += (r - this.round) * damp(4, dt);
-      const h = o.up + 0.55 * Math.sin(this.angle * 0.7);
+      const tilt = p.gx * Math.sin(this.angle) + p.gz * Math.cos(this.angle);
+      const h = o.up + 0.55 * Math.sin(this.angle * 0.7) + p.level + tilt * this.round;
       cam.position.set(x + Math.sin(this.angle) * this.round, h, z + Math.cos(this.angle) * this.round);
       cam.up.set(0, 1, 0);
-      cam.lookAt(x, o.look, z);
+      cam.lookAt(x, o.look + p.level, z);
       fov = o.fov;
     } else if (this.view === 'bonnet' || this.view === 'cockpit') {
       body.updateWorldMatrix(true, false);
@@ -209,28 +210,32 @@ export class CarCamera {
         this.drag.x *= Math.exp(-dt * 2.4);
         this.drag.y *= Math.exp(-dt * 2.4);
       }
-      this.lag += (clamp(p.accelLong * 0.055, -0.45, 0.6) - this.lag) * damp(3, dt);
+      // The car pulls away from the camera when it speeds up, and comes closer under the brakes.
+      this.lag += (clamp(p.accelLong * 0.078, -0.65, 0.9) - this.lag) * damp(3, dt);
       const to = this.view === 'far' ? this.far : this.chase;
-      const want = to.back + this.lag + clamp(v * 0.012, 0, 0.7);
+      const want = to.back + this.lag + clamp(v * 0.022, 0, 1.4);
       const a = this.yaw + (back ? Math.PI : 0) - this.drag.x;
       const sx = Math.sin(a);
       const cz = Math.cos(a);
       // Pull in when a wall is behind the car.
       let free = want;
       for (let r = 2; r <= want + 0.4; r += 0.4)
-        if (this.blocked(p.x - sx * r, p.z - cz * r)) {
+        if (this.blocked(p.x - sx * r, p.z - cz * r, p.level)) {
           free = Math.max(2.4, r - 0.8);
           break;
         }
       this.dist += (free - this.dist) * damp(free < this.dist ? 14 : 3.5, dt);
-      const h = to.up + this.drag.y * 5 + p.heave * 0.4;
+      // On a hill the camera follows the slope, or it would look into the road or into the sky.
+      const grade = p.gx * sx + p.gz * cz;
+      const bounce = p.heave - p.level;
+      const h = to.up + this.drag.y * 5 + p.level + bounce * 0.4 - grade * this.dist * 0.75;
       cam.position.set(p.x - sx * this.dist + wob(1.1) * 0.3, h + wob(1.3) * 0.25, p.z - cz * this.dist);
-      this.look.set(p.x + sx * to.ahead, to.look + p.heave * 0.5, p.z + cz * to.ahead);
+      this.look.set(p.x + sx * to.ahead, to.look + p.level + bounce * 0.5 + grade * to.ahead, p.z + cz * to.ahead);
       this.above(dt, p, back);
       cam.up.set(0, 1, 0);
       cam.lookAt(this.look);
       cam.rotateZ(clamp(-p.accelLat * 0.0016, -0.02, 0.02) + wob(0.9) * 0.02);
-      fov = 54 + clamp((v - 8) * 0.36, 0, 17);
+      fov = 54 + clamp((v - 6) * 0.44, 0, 24);
     }
     // On an upright phone, see at least as much to the sides as is needed to drive.
     if (cam.aspect < 1) fov = Math.max(fov, THREE.MathUtils.radToDeg(2 * Math.atan(0.42 / cam.aspect)));

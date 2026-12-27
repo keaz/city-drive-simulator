@@ -111,6 +111,7 @@ export interface Tune {
 }
 
 const G = 9.81;
+const FLAT = { base: 0, gx: 0, gz: 0 } as const;
 const STEP = 1 / 240;
 /** Drift tyres. They let a car slide round a crossing of this city, in a circle of about 6 m. */
 const DRIFT = {
@@ -149,7 +150,11 @@ export class CarPhysics {
   vx = 0;
   vz = 0;
   yawRate = 0;
-  /** Body movement on the springs. */
+  /** Height of the road below the car, without kerbs, and how it climbs towards +x and +z. */
+  level = 0;
+  gx = 0;
+  gz = 0;
+  /** Height of the body on its springs. */
   heave = 0;
   pitch = 0; // + = nose down
   roll = 0; // + = leaning to the right
@@ -170,8 +175,12 @@ export class CarPhysics {
   odometer = 0;
   readonly wheels: readonly WheelState[];
   readonly tune: Tune = { power: 1, grip: 1, brakes: 1, loose: 0 };
-  /** Ground height below a world point. */
-  ground: (x: number, z: number) => number = () => 0;
+  /** Height of the ground below a world point, for something that is at about height `y`. */
+  ground: (x: number, z: number, y: number) => number = () => 0;
+  /** The road there without kerbs: its height, and its climb per metre towards +x and +z. */
+  road: (x: number, z: number, y: number) => { base: number; gx: number; gz: number; road?: boolean } = () => FLAT;
+  /** How much of the car stands on grass or earth and not on a road, 0 to 1. */
+  soft = 0;
 
   constructor(spec: Spec = CAR) {
     // Front left, front right, rear left, rear right.
@@ -188,14 +197,43 @@ export class CarPhysics {
       w.driven = spec.driven[i < 2 ? 0 : 1];
       w.load = (spec.mass * G) / 4;
     });
-    this.reset(this.x, this.z, this.yaw);
+    this.reset(this.x, this.z, this.yaw, this.level);
   }
 
-  reset(x: number, z: number, yaw: number): void {
+  reset(x: number, z: number, yaw: number, y = 0): void {
     Object.assign(this, { x, z, yaw, vx: 0, vz: 0, yawRate: 0, gear: 1, rpm: this.spec.idle, steer: 0 });
-    Object.assign(this, { heave: 0, pitch: 0, roll: 0, accelLong: 0, accelLat: 0 });
+    const { base, gx, gz } = this.road(x, z, y + 0.5);
+    Object.assign(this, { level: base, gx, gz, heave: base, accelLong: 0, accelLat: 0 });
+    Object.assign(this, { pitch: -this.climb, roll: this.bank });
     this.heaveV = this.pitchV = this.rollV = 0;
-    for (const w of this.wheels) w.spin = 0;
+    for (const w of this.wheels) {
+      w.spin = 0;
+      w.ground = this.plane(w);
+    }
+  }
+
+  /** Everything that moves, to go back to this moment later. */
+  save(): unknown {
+    const own: Record<string, number | boolean> = {};
+    for (const [k, v] of Object.entries(this)) if (typeof v === 'number' || typeof v === 'boolean') own[k] = v;
+    return { own, wheels: this.wheels.map((w) => ({ ...w })) };
+  }
+  load(from: unknown): void {
+    const s = from as { own: Record<string, number | boolean>; wheels: WheelState[] };
+    Object.assign(this, s.own);
+    this.wheels.forEach((w, i) => Object.assign(w, s.wheels[i]));
+  }
+
+  /** How steeply the road climbs ahead of the car, and to its left. */
+  get climb(): number {
+    return this.gx * Math.sin(this.yaw) + this.gz * Math.cos(this.yaw);
+  }
+  get bank(): number {
+    return this.gx * Math.cos(this.yaw) - this.gz * Math.sin(this.yaw);
+  }
+  /** Height of the road below a wheel, kerbs left out. */
+  plane(w: { x: number; z: number }): number {
+    return this.level + this.climb * w.z + this.bank * w.x;
   }
 
   /** Speed along the car, m/s. Negative when reversing. */
@@ -220,6 +258,12 @@ export class CarPhysics {
   update(dt: number, c: Controls): void {
     const n = clamp(Math.round(dt / STEP), 1, 24);
     const h = Math.min(dt, 0.1) / n;
+    const { base, gx, gz, road } = this.road(this.x, this.z, this.level + 0.5);
+    const k = Math.min(1, dt * 12);
+    this.soft += ((road === false ? 1 : 0) - this.soft) * Math.min(1, dt * 7);
+    this.level += (base - this.level) * k;
+    this.gx += (gx - this.gx) * k;
+    this.gz += (gz - this.gz) * k;
     for (let i = 0; i < n; i++) this.step(h, c);
   }
 
@@ -296,7 +340,8 @@ export class CarPhysics {
       const rollV = pz * cs + px * sn;
       const sideV = px * cs - pz * sn;
 
-      const mu = spec.grip * tune.grip * (1.06 - 0.06 * (w.load / (2.4675 * spec.mass))) * (isFront ? 0.98 : 1.03 - DRIFT.rear * tune.loose);
+      // Grass and earth hold less than asphalt.
+      const mu = spec.grip * tune.grip * (1 - 0.2 * this.soft) * (1.06 - 0.06 * (w.load / (2.4675 * spec.mass))) * (isFront ? 0.98 : 1.03 - DRIFT.rear * tune.loose);
       const base = Math.max(Math.abs(rollV), 2.5);
       const hand = c.handbrake && !isFront;
       let brakeT = this.brake * spec.brakeTorque * tune.brakes * (isFront ? 0.34 : 0.16);
@@ -366,6 +411,19 @@ export class CarPhysics {
     this.vz += (af * cos - al * sin) * h;
     this.yawRate += (torque / spec.inertia) * h;
 
+    // Soft ground drags at the wheels.
+    if (this.soft > 0.01) {
+      const k = 1 - h * 0.09 * this.soft;
+      this.vx *= k;
+      this.vz *= k;
+    }
+
+    // Hills pull the car down, but never while it stands with nobody on the throttle.
+    if (this.speed >= 0.25 || this.throttle >= 0.03) {
+      this.vx -= G * this.gx * h;
+      this.vz -= G * this.gz * h;
+    }
+
     // Hold still on the brakes, so the car does not creep or twitch.
     if (this.speed < 0.25 && this.throttle < 0.03) {
       const k = Math.max(0, 1 - h * 14);
@@ -395,10 +453,17 @@ export class CarPhysics {
   private springs(h: number, sin: number, cos: number): void {
     const { spec } = this;
     const g: number[] = [];
+    // Everything goes up and down with the road; the springs only feel what is on top of that.
+    const lift = (this.gx * this.vx + this.gz * this.vz) * h;
+    this.level += lift;
+    this.heave += lift;
     for (const w of this.wheels) {
+      w.ground += lift;
       const wx = this.x + w.x * cos + w.z * sin;
       const wz = this.z - w.x * sin + w.z * cos;
-      w.ground += (this.ground(wx, wz) - w.ground) * Math.min(1, h * 45);
+      // Off the road the ground is uneven.
+      const rough = this.soft > 0.01 ? this.soft * 0.03 * Math.sin(wx * 1.9) * Math.sin(wz * 1.5 + wx * 0.6) : 0;
+      w.ground += (this.ground(wx, wz, this.level + 0.5) + rough - w.ground) * Math.min(1, h * 45);
       g.push(w.ground);
     }
     const [fl = 0, fr = 0, rl = 0, rr = 0] = g;

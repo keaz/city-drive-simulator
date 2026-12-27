@@ -8,6 +8,17 @@ const picture = (): { value: THREE.Texture | null } => ({ value: null });
 export const shared = {
   uTime: { value: 0 },
   uNight: { value: 0 },
+  /** How far lamps, signs and shop windows are switched on: 0 on a bright day, 1 at night. */
+  uLamps: { value: 0 },
+  /** How wet the ground is, and how hard it rains, 0 to 1. */
+  uWet: { value: 0 },
+  uRain: { value: 0 },
+  /** Colour of the haze, its glow towards the sun, and: how thick it is, how bright the camera likes the picture. */
+  uAir: { value: new THREE.Vector3() },
+  uGlow: { value: new THREE.Vector3() },
+  uMood: { value: new THREE.Vector2(1, 0.335) },
+  /** 1 when the reflections on wet ground are added to the finished picture (post.ts). */
+  uPools: { value: 0 },
   /** Changes with every frame, so the grain of soft shadows averages out. */
   uFrame: { value: 0 },
   /** 1 when several frames are blended, so fine grain is as good as half-transparent. */
@@ -16,6 +27,8 @@ export const shared = {
   uPlain: { value: 0 },
   /** Where the player looks from, also while shadows and mirror pictures are drawn. */
   uEye: { value: new THREE.Vector3() },
+  /** How much of the sunlight drifting clouds take away where their shadows fall, 0 to 1. */
+  uClouds: { value: 0 },
   uSunDir: { value: new THREE.Vector3(0, 1, 0) },
   uSunCol: { value: new THREE.Vector3(1, 1, 1) },
   tSky: picture(),
@@ -30,6 +43,8 @@ export const shared = {
   /** Across and up in the shadow pictures. */
   uSunX: { value: new THREE.Vector3(1, 0, 0) },
   uSunY: { value: new THREE.Vector3(0, 0, 1) },
+  /** Height of the ground, with the roads on it. The maps from above count heights from there. */
+  tGround: { value: new THREE.DataTexture(new Uint8Array(4), 1, 1) as THREE.Texture },
   tHeight: picture(),
   tLit: picture(),
   tLamp: picture(),
@@ -68,14 +83,34 @@ uniform sampler2D tSky;
 vec3 skyAt(vec3 d, float lod){ return textureLod(tSky, vec2(atan(d.z, d.x) * 0.15915494 + 0.5, asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5), lod).rgb; }
 `;
 
-/** Maps of the city from above and the light samples between the buildings. */
+/** Metres that the ground picture covers, and its pixels across. Its first and last ones lie on the edges. */
+export const GROUND = { side: 3000, pixels: 376 } as const;
+/** Slopes of the waves on sea and river at a place, `far` metres from the eye. Needs `vnoise`. */
+export const WAVES = /* glsl */ `
+vec2 waves(vec2 w, float far, float t){
+  // Waves of three sizes that run in different directions. Small ones fade out with distance.
+  vec2 s = vec2(0.0);
+  for (int i = 0; i < 5; i++) {
+    float f = float(i), k = 0.09 * pow(2.1, f), a = 1.1 + f * 1.9; vec2 d = vec2(cos(a), sin(a));
+    float fade = smoothstep(1.2, 0.3, k * far * 0.0035);
+    s += d * cos(dot(w, d) * k + t * sqrt(9.8 * k) + 5.0 * vnoise(w * k * 0.21 + f * 7.0)) * 0.06 * fade;
+  }
+  return s + (vec2(vnoise(w * 1.7 + t * 0.7), vnoise(w * 1.7 - t * 0.6 + 31.0)) - 0.5) * 0.16 * smoothstep(90.0, 10.0, far);
+}`;
+/** Maps of the city from above and the light samples between the buildings. All places are given with their height over the ground. */
 export const FIELD = /* glsl */ `
+uniform sampler2D tGround;
+float groundAt(vec2 xz){ return textureLod(tGround, xz * ${((GROUND.pixels - 1) / GROUND.pixels / GROUND.side).toFixed(9)} + 0.5, 0.0).r; }
+// The bare land with the beds of river and sea.
+float bedAt(vec2 xz){ return textureLod(tGround, xz * ${((GROUND.pixels - 1) / GROUND.pixels / GROUND.side).toFixed(9)} + 0.5, 0.0).g; }
 uniform sampler2D tHeight, tLit, tLamp, tP0, tP1, tP2;
 uniform vec4 uMap; uniform float uProbeN; uniform vec3 uSunDir, uSunCol, uSkyOn[4];
 struct Ambient { vec4 sky; vec3 bounce; vec3 from; };
 vec2 mapUv(vec2 xz){ return (xz - uMap.xy) * uMap.zw; }
+// The sky picture itself is no use here: straight up, its columns meet and the smallest tilt picks another one.
+vec3 skyOn(vec3 n){ return max(uSkyOn[0] + uSkyOn[1] * n.x + uSkyOn[2] * n.y + uSkyOn[3] * n.z, uSkyOn[0] * 0.25); }
 Ambient ambientAt(vec3 p){
-  vec2 u = clamp(mapUv(p.xz), 0.5 / uProbeN, 1.0 - 0.5 / uProbeN);
+  vec2 at = mapUv(p.xz), u = clamp(at, 0.5 / uProbeN, 1.0 - 0.5 / uProbeN);
   float l = clamp(log2(max(p.y - ${PROBE.low.toFixed(2)}, 0.0) / ${PROBE.step.toFixed(2)} + 1.0) * ${(1 / Math.log2(PROBE.grow)).toFixed(5)}, 0.0, ${(PROBE.levels - 1.001).toFixed(3)});
   float a = floor(l), f = l - a, b = a + 1.0;
   vec2 ua = (u + vec2(mod(a, 4.0), floor(a * 0.25))) * vec2(0.25, 0.5), ub = (u + vec2(mod(b, 4.0), floor(b * 0.25))) * vec2(0.25, 0.5);
@@ -83,10 +118,11 @@ Ambient ambientAt(vec3 p){
   vec4 s1 = mix(textureLod(tP1, ua, 0.0), textureLod(tP1, ub, 0.0), f);
   vec4 s2 = mix(textureLod(tP2, ua, 0.0), textureLod(tP2, ub, 0.0), f);
   float w = s1.a + 1e-4;
-  return Ambient(s0 / w + vec4(1e-5), s1.rgb / w, s2.xyz / w);
+  // Beyond the maps: open land with nothing near it.
+  float out_ = smoothstep(0.46, 0.495, max(abs(at.x - 0.5), abs(at.y - 0.5)));
+  vec3 ground = vec3(0.045, 0.05, 0.035) * (uSunCol * max(uSunDir.y, 0.0) / 3.14159265 + skyOn(vec3(0.0, 1.0, 0.0)));
+  return Ambient(mix(s0 / w + vec4(1e-5), vec4(0.47, 0.0, 0.7, 0.0), out_), mix(s1.rgb / w, ground, out_), mix(s2.xyz / w, vec3(0.0, -1.5, 0.0), out_));
 }
-// The sky picture itself is no use here: straight up, its columns meet and the smallest tilt picks another one.
-vec3 skyOn(vec3 n){ return uSkyOn[0] + uSkyOn[1] * n.x + uSkyOn[2] * n.y + uSkyOn[3] * n.z; }
 // Light on a surface facing n, per unit of colour.
 vec3 ambientOn(Ambient a, vec3 n){
   return skyOn(n) * max(a.sky.x + 0.6667 * dot(a.sky.yzw, n), 0.0)
@@ -108,10 +144,13 @@ const FEW = 6;
 export const LIGHT = /* glsl */ `
 #define PI 3.14159265
 #define SUN_RANGE ${SUN_RANGE.toFixed(1)}
-uniform float uTime, uNight, uFrame, uGrain, uPlain;
+uniform float uTime, uNight, uLamps, uWet, uRain, uPools, uFrame, uGrain, uPlain, uClouds;
 uniform highp sampler2DShadow tSunCmp; uniform highp sampler2D tSunZ;
 uniform mat4 uSunM[4]; uniform vec4 uSunSize; uniform vec3 uSoft, uSunX, uSunY;
 uniform vec3 uHeadPos, uHeadDir, uSirenA, uSirenB; uniform vec4 uSiren; uniform vec2 uSirenTurn;
+varying float vGround;
+// This place, with its height over the ground.
+#define LOW (vWPos - vec3(0.0, vGround, 0.0))
 ${NOISE}
 ${SKY}
 ${FIELD}
@@ -125,9 +164,10 @@ float sunAt(vec3 p, vec3 n){
     size = uSunSize[c]; tx = size * uSoft.z;
     q = (uSunM[c] * vec4(p + n * (0.008 + tx * 0.7), 1.0)).xyz;
     vec2 e = abs(q.xy - 0.5);
-    if (max(e.x, e.y) <= 0.485 - 0.05 * j) { i = c; break; }
+    // With a low sun the ground also leaves the picture in depth.
+    if (max(e.x, e.y) <= 0.485 - 0.05 * j && q.z > 0.0 && q.z < 0.99) { i = c; break; }
   }
-  if (i < 0) return smoothstep(-1.5, 1.5, p.y - sunHeight(p.xz + n.xz * 1.6));
+  if (i < 0) return smoothstep(-1.5, 1.5, p.y - vGround - sunHeight(p.xz + n.xz * 1.6));
   vec2 at = (q.xy + vec2(float(i & 1), float(i >> 1))) * 0.5;
   float z = q.z - (0.004 + tx * 0.35) / SUN_RANGE;
   if (uPlain > 0.5) return textureLod(tSunCmp, vec3(at, z), 0.0);
@@ -175,7 +215,7 @@ vec3 lampsOn(vec3 p, vec3 n){
   // An upright face gets the light that falls on the street in front of it.
   vec3 lamp = textureLod(tLamp, mapUv(p.xz + n.xz * 3.5), 0.0).rgb;
   // It comes from above, so shapes turn dark downwards.
-  float reach = smoothstep(11.0, 5.0, p.y) * (0.08 + 0.92 * pow(0.5 + 0.5 * n.y, 2.2));
+  float reach = smoothstep(11.0, 5.0, p.y - vGround) * (0.08 + 0.92 * pow(0.5 + 0.5 * n.y, 2.2));
   vec3 hv = p - uHeadPos; float hd = length(hv); vec3 hn = hv / hd;
   float along = dot(hn, uHeadDir), across = dot(hv, vec3(uHeadDir.z, 0.0, -uHeadDir.x));
   float beam = smoothstep(0.86, 0.985, along) * (exp(-pow((abs(across) - 0.7) / (0.55 + hd * 0.13), 2.0)) + 0.25);
@@ -221,9 +261,9 @@ vec3 cityMirror(vec3 p, vec3 r, float lod, float j){
     vec2 w = fract(vec2(u / 2.7, q.y / 3.8)); vec2 id = floor(vec2(u / 2.7, q.y / 3.8));
     float win = mix(0.5, step(0.14, w.x) * step(w.x, 0.86) * step(0.2, w.y) * step(w.y, 0.86), sharp);
     c *= 1.0 - 0.8 * win;
-    g = win * (skyAt(normalize(vec3(reflect(r, m).xz, 0.5).xzy), 5.0) * 0.32 + uNight * vec3(1.0, 0.75, 0.48) * mix(0.16, step(0.62, hash21(id)) * 0.5, sharp));
-    if (h.r < 0.0 && q.y < 3.6) g += vec3(1.0, 0.82, 0.6) * (0.12 + uNight * 0.8);
-  } else g = c * textureLod(tLamp, mapUv(q.xz), 0.0).rgb * uNight * 1.5;
+    g = win * (skyAt(normalize(vec3(reflect(r, m).xz, 0.5).xzy), 5.0) * 0.32 + uLamps * vec3(1.0, 0.75, 0.48) * mix(0.16, step(0.62, hash21(id)) * 0.5, sharp));
+    if (h.r < 0.0 && q.y < 3.6) g += vec3(1.0, 0.82, 0.6) * (0.12 + uLamps * 0.8);
+  } else g = c * textureLod(tLamp, mapUv(q.xz), 0.0).rgb * uLamps * 1.5;
   vec3 col = c * (ambientOn(a, m) + uSunCol * max(dot(m, uSunDir), 0.0) * lit / PI) + g;
   return mix(sky, col, exp(-t * 0.0016));
 }

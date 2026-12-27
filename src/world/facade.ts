@@ -2,12 +2,13 @@ import * as THREE from 'three';
 import { lit } from '../core/lit.ts';
 import { GeoBuilder, type P2 } from './geometry.ts';
 import type { Photo } from './roads.ts';
+import { PHOTOS, type Surfaces } from './surfaces.ts';
 
 // Building walls are plain surfaces; this shader cuts real-looking windows into them: recessed
 // frames, sills, panes that mirror the street, blinds, and furnished rooms behind the glass.
 
 /** What a wall is made of. */
-export const WALL = { plaster: 0, brick: 1, slabs: 2, panel: 3 } as const;
+export const WALL = { plaster: 0, brick: 1, slabs: 2, panel: 3, render: 4 } as const;
 
 export interface FacadeStyle {
   bay: number; // window spacing, m
@@ -28,6 +29,20 @@ export interface FacadeStyle {
 
 export class FacadeBuilder {
   readonly geo = new GeoBuilder();
+
+  /** Walls without windows: whatever `draw` adds, with metres as its texture coordinates. */
+  blank(kind: FacadeStyle['kind'], wall: FacadeStyle['wall'], seed: number, draw: (g: GeoBuilder) => void): void {
+    const g = this.geo;
+    const from = g.pos.length / 3;
+    draw(g);
+    for (let i = from; i < g.pos.length / 3; i++) {
+      g.attr('aFace', 2, g.uv[i * 2]!, g.uv[i * 2 + 1]!);
+      g.attr('aGrid', 3, 900, 900, seed);
+      g.attr('aWin', 4, 0.2, 2000, 0, 0.1);
+      g.attr('aGlass', 4, 0.2, 0.2, 0.2, 1);
+      g.attr('aWall', 4, ...wall, 0.88 + kind * 10);
+    }
+  }
 
   /** Walls round an outline, from `y0` up. Returns their top. */
   walls(points: readonly P2[], y0: number, floors: number, s: FacadeStyle, seed: number, smooth = false): number {
@@ -97,7 +112,7 @@ vec3 roomPhoto(vec3 hit, vec3 room, vec2 at, vec2 size, bool turned, float px){
 
 const SURFACE = /* glsl */ `
 {
-  vec3 T = normalize(cross(vec3(0.0, 1.0, 0.0), G)), D = -V;
+  vec3 T = abs(G.y) > 0.99 ? vec3(1.0, 0.0, 0.0) : normalize(cross(vec3(0.0, 1.0, 0.0), G)), D = -V;
   // View and sun as seen from the wall: right, up, and into it (view) or out of it (sun).
   vec3 r = vec3(dot(D, T), D.y, max(-dot(D, G), 0.02)), s = vec3(dot(uSunDir, T), uSunDir.y, dot(uSunDir, G));
   float fu = fwidth(vFace.x), fv = fwidth(vFace.y), seed = vGrid.z, bay = vGrid.x, fl = vGrid.y;
@@ -115,18 +130,26 @@ const SURFACE = /* glsl */ `
   vec3 tex = texture2D(uConcrete, f / 3.4 + seed).rgb;
   vec2 wsl = (texture2D(uConcreteN, f / 3.4 + seed).xy * 2.0 - 1.0) * vec2(1.0, -1.0);
   vec3 wall = vWall.rgb * mix(1.0, dot(tex, vec3(0.333)) / 0.42, kind > 2.5 ? 0.12 : 0.5);
+  // How strongly the slopes of the photo show, and its roughness.
+  vec3 ps; float relief = kind < 2.5 ? 0.45 : 0.0;
   if (kind > 0.5 && kind < 1.5) {
-    vec2 b = f / vec2(0.225, 0.075); b.x += 0.5 * mod(floor(b.y), 2.0);
-    vec2 bi = floor(b), bf = fract(b);
-    float face = inBox(bf.x, 0.024, 0.976, fu / 0.225) * inBox(bf.y, 0.075, 0.925, fv / 0.075), t1 = hash21(bi + 3.0);
-    vec3 brick = vWall.rgb * mix(1.0, (0.62 + 0.72 * t1) * (0.85 + 0.3 * dot(tex, vec3(0.8))), show) * mix(vec3(1.0), vec3(0.92, 1.0, 1.12), show * step(0.86, hash21(bi + 19.0)));
-    wall = mix(brick, vec3(0.42, 0.4, 0.36) * (0.8 + 0.4 * tex.r), mix(0.17, 1.0 - face, show));
-    wsl = mix(wsl, vec2(smoothstep(0.9, 1.0, bf.x) - smoothstep(0.1, 0.0, bf.x), smoothstep(0.8, 1.0, bf.y) - smoothstep(0.2, 0.0, bf.y)), 0.55) * show;
+    vec3 k = photoOf(f + seed * vec2(1.7, 0.0), vWall.r < 0.32 ? 0.0 : 1.0, 0.75, ps);
+    wall = vWall.rgb * k * (0.78 + 0.44 * fbm(f * 0.3 + seed)); wsl = ps.xy; relief = 0.9; wr = mix(wr, ps.z, 0.6);
+  } else if (kind > 1.5 && kind < 2.5 && wr > 0.82) {
+    // Rough blocks of stone.
+    vec3 k = photoOf(f + seed * vec2(2.3, 0.0), 2.0, 0.8, ps);
+    wall = vWall.rgb * k * (0.8 + 0.4 * fbm(f * 0.25 + seed)); wsl = ps.xy; relief = 1.0;
   } else if (kind > 1.5 && kind < 2.5) {
     vec2 sz = vec2(bay / max(1.0, floor(bay / 0.95 + 0.5)), fl / max(1.0, floor(fl / 0.62 + 0.5))), tc = f / sz;
     vec2 e = (0.5 - abs(fract(tc) - 0.5)) * sz;
     wall *= 0.88 + 0.24 * hash21(floor(tc) + seed);
     wall *= 1.0 - 0.6 * max(strip(e.x, 0.0, 0.005, fu), strip(e.y, 0.0, 0.005, fv));
+  } else if (kind > 3.5) {
+    // Painted plaster: trowel marks close by, clouds of dirt from further away, and a few cracks.
+    vec3 k = photoOf(f + seed * 3.1, 3.0, 0.4, ps), q; k *= mix(vec3(1.0), photoOf(f * 0.23 + seed * 5.3, 4.0, 0.7, q), 0.6);
+    wall = vWall.rgb * k * (0.84 + 0.3 * fbm(f * vec2(0.4, 0.6) + seed)); wsl = ps.xy; relief = 0.8;
+    float line = abs(vnoise(f * 0.8 + seed * 7.0) + 0.3 * vnoise(f * 4.3) + 0.08 * vnoise(f * 17.0) - 0.68);
+    wall *= 1.0 - 0.55 * smoothstep(0.011 + px * 0.5, 0.004, line) * smoothstep(0.5, 0.62, vnoise(f * 0.31 + seed * 11.0)) * show;
   } else {
     float joint = max(strip(p.y, 0.0, 0.012, fv), strip(min(p.x, bay - p.x), 0.0, 0.009, fu));
     wall *= 1.0 - 0.5 * joint * step(0.2, wr);
@@ -134,14 +157,14 @@ const SURFACE = /* glsl */ `
   // Rain leaves streaks, most of all below the sills.
   float below = p.y < a0.y ? a0.y - p.y : fl - p.y + a0.y;
   float drip = ribbon ? 0.6 : smoothstep(a0.x - 0.12, a0.x + 0.1, p.x) * smoothstep(a1.x + 0.12, a1.x - 0.1, p.x);
-  float streak = vnoise(vec2(f.x * 2.3 + seed * 9.0, f.y * 0.12)) * 0.55 + vnoise(vec2(f.x * 9.0, f.y * 0.3 + seed)) * 0.45;
-  float stain = kind > 2.5 ? 0.35 : 1.0;
+  float streak = vnoise(vec2(f.x * 2.3 + seed * 9.0, f.y * 0.12)) * 0.8 + vnoise(vec2(f.x * 7.0, f.y * 0.3 + seed)) * 0.2;
+  float stain = kind > 3.5 ? 0.7 : kind > 2.5 ? 0.35 : 1.0;
   wall *= 1.0 - stain * (0.3 * smoothstep(0.35, 0.85, streak) + 0.34 * drip * exp(-below * 1.3) * smoothstep(0.3, 0.75, vnoise(vec2(f.x * 13.0, id.y * 3.0 + seed))));
-  wall *= 1.0 - 0.3 * exp(-f.y * 0.5) * step(vWPos.y, 6.0);
+  wall *= 1.0 - 0.3 * exp(-f.y * 0.5) * step(LOW.y, 6.0);
 
   // Stone sills and lintels round windows that are cut into the wall.
   float ledge = 0.0;
-  if (!ribbon && vWin.x > 0.25 && kind < 2.5) {
+  if (!ribbon && vWin.x > 0.25 && (kind < 2.5 || kind > 3.5)) {
     float over = strip(p.y, a1.y + 0.11, 0.1, fv) * inBox(p.x, a0.x - 0.12, a1.x + 0.12, fu) * step(0.5, kind) * step(kind, 1.5);
     ledge = strip(p.y, a0.y - 0.05, 0.05, fv) * inBox(p.x, a0.x - 0.07, a1.x + 0.07, fu);
     wall = mix(wall, vec3(0.52, 0.5, 0.45) * (0.75 + 0.5 * tex.r), max(ledge, over * 0.9));
@@ -175,13 +198,13 @@ const SURFACE = /* glsl */ `
   float onDay = office ? step(0.3, group) * step(0.1, h3) : step(0.8, h3);
   float onNight = office ? min(step(0.52, group) * step(0.2, h3) + step(0.92, h3), 1.0) : step(0.46, h3);
   vec3 lampCol = office ? mix(vec3(1.0, 0.95, 0.86), vec3(0.88, 0.95, 1.0), step(0.6, hash21(vec2(seed, 3.0)))) : mix(vec3(1.0, 0.76, 0.48), vec3(1.0, 0.9, 0.74), h2);
-  float lamp = mix(onDay * (office ? 0.11 : 0.05), onNight * (0.6 + 0.4 * h2), uNight);
+  float lamp = mix(onDay * (office ? 0.11 : 0.05), onNight * (0.6 + 0.4 * h2), uLamps);
   vec3 inside = pic * (lamp * lampCol + (1.0 - uNight) * vec3(0.95, 1.0, 1.1) * 0.1 * exp(-hit.z * 0.45));
   // Sunlight that falls through the window onto floor and furniture.
   if (s.z > 0.06 && uNight < 0.5) {
     vec2 o = hit.xy + vec2(r.x / r.z * 0.4 * hit.z, 0.08) + s.xy / s.z * hit.z, w = vec2(mod(o.x, bay), o.y);
     float in_ = inBox(o.x, 0.0, room.x, 0.05) * (ribbon ? 1.0 : inBox(w.x, a0.x, a1.x, 0.05)) * inBox(w.y, a0.y, a1.y, 0.05);
-    inside += pic * uSunCol * 0.17 * in_ * smoothstep(-1.5, 1.5, vWPos.y - sunHeight(vWPos.xz + G.xz * 1.6));
+    inside += pic * uSunCol * 0.17 * in_ * smoothstep(-1.5, 1.5, LOW.y - sunHeight(vWPos.xz + G.xz * 1.6));
   }
 
   // --- blinds and curtains just behind the glass
@@ -219,21 +242,21 @@ const SURFACE = /* glsl */ `
   }
   // Panes are never perfectly flat, so each one bends its reflection a little differently.
   vec2 tilt = (vec2(hw, fract(hw * 7.0)) - 0.5) * 0.014 + 0.004 * vec2(sin(f.y * 1.9 + h * 6.0), sin(f.x * 1.6 + h3 * 6.0));
-  vec3 wN = normalize(G + (T * wsl.x + vec3(0.0, 1.0, 0.0) * wsl.y) * 0.45 * smoothstep(0.03, 0.006, fu) * step(kind, 2.5) + vec3(0.0, 0.8, 0.0) * ledge * step(a0.y - 0.02, p.y));
+  vec3 wN = normalize(G + (T * wsl.x + vec3(0.0, 1.0, 0.0) * wsl.y) * relief * smoothstep(0.05, 0.01, fu) + vec3(0.0, 0.8, 0.0) * ledge * step(a0.y - 0.02, p.y));
   N = normalize(mix(mix(wN, rn, reveal), G + T * tilt.x + vec3(0.0, 1.0, 0.0) * tilt.y, clamp(glass + frame, 0.0, 1.0)));
 }
 `;
 
-export function facadeMaterial(wall: Photo, rooms: THREE.Texture): THREE.ShaderMaterial {
+export function facadeMaterial(wall: Photo, rooms: THREE.Texture, photos: Surfaces): THREE.ShaderMaterial {
   return lit({
     key: 'facade',
     mirror: 'city',
-    uniforms: { uConcrete: { value: wall.c }, uConcreteN: { value: wall.n }, uRooms: { value: rooms } },
+    uniforms: { uConcrete: { value: wall.c }, uConcreteN: { value: wall.n }, uRooms: { value: rooms }, uLayers: { value: photos.c }, uLayersN: { value: photos.n } },
     vertexPars: /* glsl */ `
       attribute vec2 aFace; attribute vec3 aGrid; attribute vec4 aWin, aGlass, aWall;
       varying vec2 vFace; flat varying vec3 vGrid; flat varying vec4 vWin; flat varying vec4 vGlass; flat varying vec4 vWall;`,
     vertexMain: 'vFace = aFace; vGrid = aGrid; vWin = aWin; vGlass = aGlass; vWall = aWall;',
-    fragmentPars: `varying vec2 vFace; flat varying vec3 vGrid; flat varying vec4 vWin; flat varying vec4 vGlass; flat varying vec4 vWall; ${OPENINGS}`,
+    fragmentPars: `varying vec2 vFace; flat varying vec3 vGrid; flat varying vec4 vWin; flat varying vec4 vGlass; flat varying vec4 vWall; ${OPENINGS} ${PHOTOS}`,
     surface: SURFACE,
   });
 }

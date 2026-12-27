@@ -46,13 +46,14 @@ export abstract class Ride {
   /** Moves body and wheels to where the physics says. */
   protected pose(p: CarPhysics): void {
     this.before.copy(this.now);
-    this.root.position.set(p.x, 0, p.z);
-    this.root.rotation.y = p.yaw;
-    this.body.position.y = p.heave;
-    this.body.rotation.set(p.pitch, 0, -p.roll);
+    const [climb, bank] = [Math.atan(p.climb), Math.atan(p.bank)];
+    this.root.position.set(p.x, p.level, p.z);
+    this.root.rotation.set(-climb, p.yaw, bank, 'YXZ');
+    this.body.position.y = p.heave - p.level;
+    this.body.rotation.set(p.pitch + climb, 0, bank - p.roll);
     this.wheels.forEach((w, i) => {
       const s = p.wheels[i < 4 ? i : i - 2]!; // a second axle at the back turns with the first
-      w.pivot.position.y = p.spec.radius + s.ground;
+      w.pivot.position.y = p.spec.radius + s.ground - p.plane(s);
       w.pivot.rotation.y = i < 2 ? p.steer : 0;
       w.spin.rotation.x = s.angle % (Math.PI * 2);
     });

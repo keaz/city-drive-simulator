@@ -1,3 +1,4 @@
+import { shared } from '../core/light.ts';
 import { clamp } from '../core/rng.ts';
 import type { CarPhysics } from '../vehicle/physics.ts';
 import { type Vehicle, VEHICLES } from '../vehicle/vehicles.ts';
@@ -38,11 +39,16 @@ export class Sound {
   private beep!: GainNode;
   /** It has been driving since the last stop, so its air brakes hiss at the next one. */
   private rolled = false;
+  /** The throttle a moment ago, and when the exhaust last crackled. */
+  private gas = 0;
+  private popped = 0;
   private skid!: GainNode;
   private skidTone!: BiquadFilterNode;
   private wind!: GainNode;
   private windTone!: BiquadFilterNode;
   private rumble!: GainNode;
+  private rain!: GainNode;
+  private spray!: GainNode;
   private hornGain!: GainNode;
   private noise!: AudioBuffer;
   muted = false;
@@ -83,6 +89,8 @@ export class Sound {
     [this.wind, this.windTone] = hiss('bandpass', 500, 0.5);
     [this.skid, this.skidTone] = hiss('bandpass', 950, 5);
     [this.rumble] = hiss('lowpass', 170, 0.4);
+    [this.rain] = hiss('bandpass', 2400, 0.35);
+    [this.spray] = hiss('highpass', 3200, 0.4);
     const [hum] = hiss('lowpass', 260, 0.3);
     hum.gain.value = 0.05;
 
@@ -170,6 +178,13 @@ export class Sound {
     set(e.tone.frequency, (diesel ? 1100 + 700 * r + 2300 * p.throttle : 380 + 900 * r + 4200 * p.throttle * (0.25 + r)) * (on.inside ? 0.6 : 1));
     set(this.turbo.osc.frequency, 1800 + 4600 * r * (0.5 + 0.5 * p.throttle), 0.25);
     set(this.turbo.gain.gain, 0.012 * diesel * p.throttle * r, 0.2);
+    // Petrol engines crackle in the exhaust when the driver lifts off at high revs.
+    if (!diesel && this.gas > 0.6 && p.throttle < 0.25 && r > 0.55 && t - this.popped > 1.2) {
+      this.popped = t;
+      const n = 3 + Math.floor(Math.random() * 4);
+      for (let i = 0; i < n; i++) setTimeout(() => this.burst(0.05 + Math.random() * 0.04, 900 + Math.random() * 1300, (0.1 + Math.random() * 0.12) * (on.inside ? 0.5 : 1), 'bandpass'), 60 + i * 70 + Math.random() * 60);
+    }
+    this.gas += (p.throttle - this.gas) * 0.2;
     const v = p.speed;
     // Heavy vehicles: the brakes let off their air at a stop, and a beeper warns when they back up.
     const heavy = p.spec.mass > 4000;
@@ -184,9 +199,12 @@ export class Sound {
     const s = p.slide;
     set(this.skid.gain, clamp(s * 0.75, 0, 0.6) * clamp(v / 6, 0, 1), 0.05);
     set(this.skidTone.frequency, 780 + 260 * clamp(v / 30, 0, 1) + 160 * s, 0.08);
-    set(this.wind.gain, Math.pow(clamp(v / 60, 0, 1), 1.6) * 0.5);
-    set(this.windTone.frequency, 350 + v * 14);
+    set(this.wind.gain, Math.pow(clamp(v / 55, 0, 1), 1.5) * (on.inside ? 0.45 : 0.75));
+    set(this.windTone.frequency, 350 + v * 16);
     set(this.rumble.gain, clamp(v / 35, 0, 1) * 0.5);
+    // Rain on the roof, and water thrown up by the tyres.
+    set(this.rain.gain, shared.uRain.value * (on.inside ? 0.13 : 0.085), 0.4);
+    set(this.spray.gain, shared.uWet.value * clamp(v / 32, 0, 1) * (on.inside ? 0.03 : 0.07), 0.1);
     set(this.hornGain.gain, on.horn ? 0.11 : 0, 0.012);
   }
 

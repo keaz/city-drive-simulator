@@ -41,8 +41,13 @@ export class Ghost {
     this.mesh.layers.set(SMALL);
   }
 
+  /** Height of the road, for something that is at about height `y`. */
+  ground: (x: number, z: number, y: number) => number = () => 0;
+  private level = 0;
+
   /** Before a race: gets the best run ready and starts new notes. */
-  begin(id: string): void {
+  begin(id: string, level = 0): void {
+    this.level = level;
     this.id = id;
     this.now = [];
     this.best = [];
@@ -63,6 +68,10 @@ export class Ghost {
     if (time * RATE >= this.now.length / 3) this.now.push(Math.round(car.x * 50), Math.round(car.z * 50), Math.round(Math.atan2(Math.sin(car.yaw), Math.cos(car.yaw)) * 1000));
     this.show(time);
   }
+  /** Forgets what was noted after this time: the driver went back to it. */
+  cut(time: number): void {
+    this.now.length = Math.min(this.now.length, Math.ceil(time * RATE) * 3);
+  }
   private show(time: number): void {
     const last = this.best.length / 3 - 1;
     const k = time * RATE;
@@ -72,7 +81,9 @@ export class Ghost {
     const f = k - i;
     const v = (n: number, j: number): number => this.best[(i + j) * 3 + n]!;
     const turned = (v(2, 1) - v(2, 0)) / 1000;
-    this.mesh.position.set((v(0, 0) + (v(0, 1) - v(0, 0)) * f) / 50, 0, (v(1, 0) + (v(1, 1) - v(1, 0)) * f) / 50);
+    const [x, z] = [(v(0, 0) + (v(0, 1) - v(0, 0)) * f) / 50, (v(1, 0) + (v(1, 1) - v(1, 0)) * f) / 50];
+    this.level = this.ground(x, z, this.level + 0.5);
+    this.mesh.position.set(x, this.level, z);
     this.mesh.rotation.y = v(2, 0) / 1000 + Math.atan2(Math.sin(turned), Math.cos(turned)) * f;
   }
   hide(): void {
